@@ -49,12 +49,23 @@ const DATASET_SOURCE_GROUPS = [
   { key: "tsb_uad", label: "TSB-UAD Benchmark" },
 ];
 
+const SUB_ESTIMATOR_OPTIONS = {
+  estimator: ["Ridge", "LinearRegression", "RandomForestRegressor", "GradientBoostingRegressor"],
+  regressor: ["Ridge", "LinearRegression", "RandomForestRegressor", "GradientBoostingRegressor"],
+  forecaster: ["NaiveForecaster", "PolynomialTrendForecaster"],
+  base_forecaster: ["PolynomialTrendForecaster", "NaiveForecaster"],
+  residual_forecaster: ["NaiveForecaster", "PolynomialTrendForecaster"],
+  classifier: ["RandomForestClassifier", "KNeighborsTimeSeriesClassifier", "TimeSeriesForestClassifier"],
+  clusterer: ["KMeans"],
+};
+
 const state = {
   catalog: null,
   chain: [],
   models: [],
   result: null,
   lastRunId: null,
+  lastRecommendations: [],
   datasetInfo: null,
   datasetInfoCache: {},
   chartDisplayStart: 0,
@@ -337,6 +348,54 @@ function bindEvents() {
   ["studioRollingWindow", "studioRollingHorizon", "studioRollingStride"].forEach((id) => {
     el(id)?.addEventListener("input", onStudioRollingInput);
     el(id)?.addEventListener("change", onStudioRollingInput);
+  });
+  el("studioRollingRefit")?.addEventListener("change", (ev) => {
+    setEvalInput("rolling_refit", ev.target.value);
+    state.splitDirty = Boolean(state.result);
+    updateDataConfigSummary();
+    renderPipeline();
+    scheduleCodePreview(true);
+  });
+  el("studioPiSelect")?.addEventListener("change", (ev) => {
+    const val = ev.target.value === "0" ? "" : ev.target.value;
+    setEvalInput("pi_coverage", val);
+    state.splitDirty = Boolean(state.result);
+    updateDataConfigSummary();
+    renderPipeline();
+    scheduleCodePreview(true);
+  });
+  el("channelSelect")?.addEventListener("change", (ev) => {
+    setEvalInput("channel", ev.target.value);
+    state.splitDirty = Boolean(state.result);
+    updateDataConfigSummary();
+    renderPipeline();
+    scheduleCodePreview(true);
+  });
+  el("subEstimatorBox")?.addEventListener("change", () => {
+    renderPipeline();
+    scheduleCodePreview(true);
+  });
+  el("recommendButton")?.addEventListener("click", fetchRecommendations);
+  el("closeRecommendBtn")?.addEventListener("click", () => {
+    if (el("recommendDrawer")) el("recommendDrawer").hidden = true;
+  });
+  el("recommendList")?.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-apply-rec]");
+    if (!btn) return;
+    applyRecommendation(Number(btn.dataset.applyRec));
+  });
+  el("arenaCompareButton")?.addEventListener("click", () => runArenaCompare("fast"));
+  el("arenaFoundationButton")?.addEventListener("click", () => runArenaCompare("foundation"));
+  el("sweepButton")?.addEventListener("click", runGridSweep);
+  el("exportJsonButton")?.addEventListener("click", exportRunSnapshotJson);
+  el("multiChannelGrid")?.addEventListener("click", (ev) => {
+    const card = ev.target.closest("[data-channel-name]");
+    if (!card) return;
+    const ch = card.dataset.channelName;
+    if (el("channelSelect")) el("channelSelect").value = ch;
+    setEvalInput("channel", ch);
+    updateDataConfigSummary();
+    runExperiment();
   });
   el("rollPrevBtn")?.addEventListener("click", () => stepRollingWindow(-1));
   el("rollNextBtn")?.addEventListener("click", () => stepRollingWindow(1));
@@ -869,11 +928,33 @@ function renderDatasetInfoBar() {
   if (info.n_vars !== undefined) {
     parts.push(`Vars: ${info.n_vars}`);
   }
+  if (info.channels && info.channels.length > 1) {
+    parts.push(`Channels: ${info.channels.length}`);
+  }
   if (info.online && !parts.length) {
     parts.push("Online dataset (fetched on run)");
   }
   box.textContent = parts.join(" · ");
   box.hidden = parts.length === 0;
+  renderChannelSelect(info);
+}
+
+function renderChannelSelect(info) {
+  const wrap = el("channelSelectWrap");
+  const sel = el("channelSelect");
+  if (!wrap || !sel) return;
+  const channels = Array.isArray(info?.channels) ? info.channels : [];
+  if (channels.length <= 1) {
+    wrap.hidden = true;
+    sel.innerHTML = "";
+    return;
+  }
+  const prev = sel.value || info.target_col || channels[0];
+  sel.innerHTML = channels
+    .map((ch) => `<option value="${escapeHtml(ch)}">${escapeHtml(ch)}</option>`)
+    .join("");
+  sel.value = channels.includes(prev) ? prev : channels[0];
+  wrap.hidden = false;
 }
 
 function renderEvalSpecInput(spec, algorithm) {
@@ -931,10 +1012,80 @@ function renderParams() {
     return `<label>${escapeHtml(label)}<input data-extra="${escapeHtml(key)}" data-type="${escapeHtml(spec.type)}" data-default="${escapeHtml(shown)}" type="text" value="${escapeHtml(shown)}" placeholder="${placeholder}"></label>`;
   });
   el("params").innerHTML = [...algorithmInputs, ...extraInputs].join("");
+  renderSubEstimatorPicker(algorithm);
   renderEvalParams(algorithm);
   renderMetricOptions();
   renderDataPresets();
+  syncSweepDefaults(algorithm);
+  if (el("arenaFoundationButton")) {
+    el("arenaFoundationButton").hidden = task !== "forecasting";
+  }
+  if (el("recommendDrawer")) {
+    el("recommendDrawer").hidden = true;
+  }
   updateDataConfigSummary();
+}
+
+function renderSubEstimatorPicker(algorithm) {
+  const box = el("subEstimatorBox");
+  if (!box) return;
+  const req = Array.isArray(algorithm?.required_params) ? algorithm.required_params : [];
+  const pickable = req.filter((p) => Object.prototype.hasOwnProperty.call(SUB_ESTIMATOR_OPTIONS, p));
+  if (!pickable.length) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+  box.innerHTML = pickable
+    .map((param) => {
+      const opts = SUB_ESTIMATOR_OPTIONS[param];
+      const label = `Sub-${param.replaceAll("_", " ")}`;
+      return `<label title="Nested sub-estimator passed to ${escapeHtml(param)}">${escapeHtml(label)}<select data-sub-estimator="${escapeHtml(param)}">${opts
+        .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
+        .join("")}</select></label>`;
+    })
+    .join("");
+  box.hidden = false;
+}
+
+function syncSweepDefaults(algorithm) {
+  const p1 = el("sweepParam1");
+  const v1 = el("sweepValues1");
+  if (!p1 || !v1) return;
+  const params = algorithm?.params || {};
+  const task = el("taskSelect")?.value;
+  if (Object.prototype.hasOwnProperty.call(params, "degree")) {
+    p1.value = "degree";
+    v1.value = "1, 2, 3, 4";
+  } else if (Object.prototype.hasOwnProperty.call(params, "window_length")) {
+    p1.value = "window_length";
+    v1.value = "6, 12, 18, 24";
+  } else if (Object.prototype.hasOwnProperty.call(params, "seasonal_period")) {
+    p1.value = "seasonal_period";
+    v1.value = "4, 6, 12, 24";
+  } else if (Object.prototype.hasOwnProperty.call(params, "threshold")) {
+    p1.value = "threshold";
+    v1.value = "1.5, 2.0, 2.5, 3.0";
+  } else if (Object.prototype.hasOwnProperty.call(params, "window")) {
+    p1.value = "window";
+    v1.value = "3, 5, 10, 15";
+  } else if (Object.prototype.hasOwnProperty.call(params, "n_estimators")) {
+    p1.value = "n_estimators";
+    v1.value = "10, 25, 50";
+  } else if (Object.prototype.hasOwnProperty.call(params, "n_clusters")) {
+    p1.value = "n_clusters";
+    v1.value = "2, 3, 4";
+  } else if (task === "forecasting") {
+    p1.value = "horizon";
+    v1.value = "6, 12, 18, 24";
+  } else {
+    const firstKey = Object.keys(params)[0] || "";
+    p1.value = firstKey;
+    const baseVal = Number(params[firstKey]);
+    v1.value = Number.isFinite(baseVal) && baseVal > 0
+      ? `${Math.max(1, Math.round(baseVal / 2))}, ${baseVal}, ${Math.round(baseVal * 2)}`
+      : "";
+  }
 }
 
 function renderEvalParams(algorithm) {
@@ -1623,6 +1774,7 @@ function renderSplitStudio() {
       if (lblA) lblA.hidden = false;
       if (lblB) lblB.hidden = false;
       if (lblC) lblC.hidden = true;
+      if (el("cfgLabelRefit")) el("cfgLabelRefit").hidden = true;
       if (el("cfgNameA")) el("cfgNameA").textContent = "Folds K";
       if (el("cfgNameB")) el("cfgNameB").textContent = "Seed";
       if (rwInp && document.activeElement !== rwInp) {
@@ -1643,6 +1795,13 @@ function renderSplitStudio() {
       if (lblA) lblA.hidden = false;
       if (lblB) lblB.hidden = twoKnob;
       if (lblC) lblC.hidden = false;
+      const showRefit = g.task === "forecasting";
+      if (el("cfgLabelRefit")) el("cfgLabelRefit").hidden = !showRefit;
+      const refitSel = el("studioRollingRefit");
+      const refitVal = String(document.querySelector('[data-eval="rolling_refit"]')?.value || "refit");
+      if (showRefit && refitSel && document.activeElement !== refitSel) {
+        refitSel.value = refitVal;
+      }
       if (el("cfgNameA")) el("cfgNameA").textContent = twoKnob ? "Window W" : g.task === "anomaly_detection" ? "Fit Lookback L" : "Lookback L";
       if (el("cfgNameB")) el("cfgNameB").textContent = g.task === "anomaly_detection" ? "Score Chunk H" : "Horizon H";
       if (el("cfgNameC")) el("cfgNameC").textContent = "Stride S";
@@ -1665,9 +1824,10 @@ function renderSplitStudio() {
           badge.textContent = `${winCount} window${winCount === 1 ? "" : "s"} · W=${g.rollingWindow}, Stride S=${g.rollingStride}`;
         } else {
           const winMode = g.rollingWindow > 0 ? `Fixed L=${g.rollingWindow}` : "Expanding";
+          const refitTag = g.task === "forecasting" && refitVal === "update" ? " · update" : "";
           badge.textContent =
             winCount > 0
-              ? `${winCount} window${winCount === 1 ? "" : "s"} · ${winMode} → H=${g.rollingHorizon} (S=${g.rollingStride})`
+              ? `${winCount} window${winCount === 1 ? "" : "s"} · ${winMode} → H=${g.rollingHorizon} (S=${g.rollingStride})${refitTag}`
               : `Eval region (${g.testLen}) < H=${g.rollingHorizon} — widen green region or reduce H`;
         }
       }
@@ -1864,6 +2024,14 @@ function renderSplitStudio() {
   }
   if (el("viewStartFocusBtn")) {
     el("viewStartFocusBtn").hidden = g.task !== "forecasting";
+  }
+  const piWrap = el("piCoverageWrap");
+  const piSel = el("studioPiSelect");
+  const showPi = g.task === "forecasting" && g.evalMode !== "rolling";
+  if (piWrap) piWrap.hidden = !showPi;
+  if (showPi && piSel && document.activeElement !== piSel) {
+    const rawPi = document.querySelector('[data-eval="pi_coverage"]')?.value || "0";
+    piSel.value = ["0", "0.8", "0.9", "0.95"].includes(String(rawPi)) ? String(rawPi) : "0";
   }
 
   // Draw sparkline canvas
@@ -2859,6 +3027,9 @@ function collectEvalParams() {
 
 function collectParams() {
   const params = { ...(state.extraParamOverrides || {}) };
+  document.querySelectorAll("[data-sub-estimator]").forEach((sel) => {
+    if (sel.value) params[sel.dataset.subEstimator] = sel.value;
+  });
   document.querySelectorAll("[data-param]").forEach((input) => {
     if (input.value === "") return;
     const num = Number(input.value);
@@ -2882,6 +3053,10 @@ function collectParams() {
       if (parsed !== undefined) params[input.dataset.extra] = parsed;
     }
   });
+  const chSel = el("channelSelect");
+  if (chSel && !el("channelSelectWrap")?.hidden && chSel.value) {
+    params.channel = chSel.value;
+  }
   return { ...params, ...collectEvalParams() };
 }
 
@@ -3273,6 +3448,7 @@ async function uploadCsvDataset() {
       setStatus("Blocked");
       return;
     }
+    const targetCol = el("csvTargetCol")?.value?.trim();
     const response = await fetch("api/datasets/upload", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -3280,6 +3456,7 @@ async function uploadCsvDataset() {
         task: el("csvTask").value,
         name: file.name,
         csv_text: csvText,
+        ...(targetCol ? { target_column: targetCol } : {}),
       }),
     });
     const data = await response.json();
@@ -3289,7 +3466,10 @@ async function uploadCsvDataset() {
       return;
     }
     registerDatasetInCatalog(data.dataset);
-    hint.textContent = `Uploaded "${data.dataset.name}" (${data.rows ?? "?"} rows) and selected it for ${data.dataset.task}.`;
+    const chNote = Array.isArray(data.channels) && data.channels.length > 1
+      ? ` · ${data.channels.length} channels (${data.channels.slice(0, 4).join(", ")}${data.channels.length > 4 ? "…" : ""})`
+      : "";
+    hint.textContent = `Uploaded "${data.dataset.name}" (${data.rows ?? "?"} rows${chNote}) and selected it for ${data.dataset.task}.`;
     setStatus("Ready");
   } catch (error) {
     hint.textContent = `CSV upload failed: ${error}`;
@@ -3835,6 +4015,7 @@ function renderResult(result) {
   state.splitDirty = false;
   updateApplyButton();
   renderMetrics(result.metrics);
+  renderMultiChannelPanel(result);
   renderTable(result.tables);
   state.view = { start: 0, length: 0 };
   state.viewKey = null;
@@ -3851,8 +4032,11 @@ function renderResult(result) {
   }
   el("reportBlock").textContent = result.report || "";
   el("logBlock").textContent = (result.log || []).join("\n");
-  el("scriptLink").href = `api/export/script?run_id=${encodeURIComponent(result.run_id)}`;
-  el("reportLink").href = `api/export/report?run_id=${encodeURIComponent(result.run_id)}`;
+  if (el("exportJsonButton")) el("exportJsonButton").disabled = false;
+  if (result.run_id) {
+    el("scriptLink").href = `api/export/script?run_id=${encodeURIComponent(result.run_id)}`;
+    el("reportLink").href = `api/export/report?run_id=${encodeURIComponent(result.run_id)}`;
+  }
 }
 
 function renderMetrics(metrics) {
@@ -3986,6 +4170,18 @@ function renderChart() {
     toggleChartControls(false);
     syncRollingBar();
     drawRollingCausalChart(ctx, series, w, h);
+    return;
+  }
+  if (series.kind === "sweep_1d") {
+    toggleChartControls(false);
+    if (el("rollingBar")) el("rollingBar").hidden = true;
+    drawSweep1DChart(ctx, series, w, h);
+    return;
+  }
+  if (series.kind === "sweep_2d") {
+    toggleChartControls(false);
+    if (el("rollingBar")) el("rollingBar").hidden = true;
+    drawSweep2DHeatmap(ctx, series, w, h);
     return;
   }
   if (el("rollingBar")) el("rollingBar").hidden = true;
@@ -4155,9 +4351,14 @@ function toggleChartControls(show) {
 
 function drawForecastWindow(ctx, points, w, h) {
   const values = [];
+  let hasPi = false;
   points.forEach((p) => {
     if (typeof p.actual === "number") values.push(p.actual);
     if (typeof p.prediction === "number") values.push(p.prediction);
+    if (typeof p.lower === "number" && typeof p.upper === "number") {
+      hasPi = true;
+      values.push(p.lower, p.upper);
+    }
   });
   const min = Math.min(...values);
   const max = Math.max(...values);
@@ -4190,6 +4391,34 @@ function drawForecastWindow(ctx, points, w, h) {
     ctx.restore();
   }
   drawAxes(ctx, w, h, pad);
+  if (hasPi) {
+    const piPts = points
+      .map((p, i) => ({ i, lo: p.lower, hi: p.upper }))
+      .filter((item) => typeof item.lo === "number" && typeof item.hi === "number");
+    if (piPts.length >= 2) {
+      const toX = (i) => pad + (i / Math.max(points.length - 1, 1)) * (w - pad * 2);
+      ctx.save();
+      ctx.beginPath();
+      piPts.forEach((item, idx) => {
+        const px = toX(item.i);
+        const py = scale(item.hi, min, max, h, pad);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      for (let idx = piPts.length - 1; idx >= 0; idx--) {
+        const item = piPts[idx];
+        ctx.lineTo(toX(item.i), scale(item.lo, min, max, h, pad));
+      }
+      ctx.closePath();
+      ctx.fillStyle = "rgba(16, 163, 127, 0.17)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(16, 163, 127, 0.45)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
   drawLine(ctx, points, "actual", "#0d0d0d", min, max, w, h, pad);
   drawLine(ctx, points, "prediction", "#10a37f", min, max, w, h, pad);
   if (points.length) {
@@ -4199,7 +4428,15 @@ function drawForecastWindow(ctx, points, w, h) {
     const endLbl = String(points[points.length - 1].x ?? points.length - 1);
     ctx.fillText(endLbl, Math.max(pad + 60, w - pad - ctx.measureText(endLbl).width), h - 12);
   }
-  drawLegend(ctx, [["actual", "#0d0d0d"], ["prediction", "#10a37f"], ["train", "rgba(37,99,235,0.28)"], ["test", "rgba(16,163,127,0.34)"]], w);
+  const piCov = state.result?.series?.meta?.pi_coverage;
+  const legendItems = [
+    ["actual", "#0d0d0d"],
+    ["prediction", "#10a37f"],
+    ...(hasPi ? [[`${Math.round((piCov || 0.9) * 100)}% PI`, "rgba(16,163,127,0.28)"]] : []),
+    ["train", "rgba(37,99,235,0.28)"],
+    ["test", "rgba(16,163,127,0.34)"],
+  ];
+  drawLegend(ctx, legendItems, w);
 }
 
 function drawRollingForecastChart(ctx, series, w, h) {
@@ -6440,6 +6677,443 @@ async function computeDistances() {
     .join("");
   showToolResult(`Distances · ${result.dataset_name}`, summary, tables, result);
   setStatus("Complete");
+}
+
+// ---------------------------------------------------------------------------
+// Auto-Recommend · One-Click Arena Compare · Grid Sweep · Snapshot · Multi-Channel
+// ---------------------------------------------------------------------------
+
+async function fetchRecommendations() {
+  const btn = el("recommendButton");
+  const drawer = el("recommendDrawer");
+  const traitsEl = el("recommendTraits");
+  const listEl = el("recommendList");
+  if (!btn || !drawer || !traitsEl || !listEl) return;
+
+  const task = el("taskSelect")?.value;
+  const datasetId = el("datasetSelect")?.value;
+  btn.disabled = true;
+  const prevLabel = btn.textContent;
+  btn.textContent = "Diagnosing dataset…";
+  try {
+    const resp = await fetch("api/recommend", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ task, dataset_id: datasetId }),
+    });
+    const data = await resp.json();
+    if (data.status !== "ok") {
+      renderError(data.error || "Recommendation failed.");
+      return;
+    }
+    state.lastRecommendations = data.recommendations || [];
+    const traits = data.traits || [];
+    traitsEl.innerHTML = traits.length
+      ? traits.map((t) => `<li>${escapeHtml(t)}</li>`).join("")
+      : "<li>Dataset diagnosed; ready to apply top pipeline.</li>";
+
+    listEl.innerHTML = state.lastRecommendations
+      .map((rec, idx) => {
+        const preNames = (rec.preprocessors || []).map((p) => (typeof p === "string" ? p : p.id).replace(/^registered-preprocessor-/, ""));
+        const tags = [...preNames.map((n) => `pre:${n}`), ...(rec.tags || [])];
+        return `<div class="rec-card">
+          <div class="rec-card-top">
+            <span class="rec-rank">#${rec.rank}</span>
+            <span class="rec-name" title="${escapeHtml(rec.title)}">${escapeHtml(rec.algorithm_name)}</span>
+            <button type="button" class="chip-btn active" data-apply-rec="${idx}">Apply &amp; Run</button>
+          </div>
+          <div class="rec-rationale">${escapeHtml(rec.rationale || rec.title)}</div>
+          ${tags.length ? `<div class="rec-tags">${tags.map((t) => `<span class="rec-tag">${escapeHtml(t)}</span>`).join("")}</div>` : ""}
+        </div>`;
+      })
+      .join("");
+    drawer.hidden = false;
+  } catch (err) {
+    renderError(`Auto-Recommend failed: ${err}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prevLabel;
+  }
+}
+
+async function applyRecommendation(idx) {
+  const rec = state.lastRecommendations?.[idx];
+  if (!rec) return;
+  el("algoSearch").value = "";
+  refreshOptions();
+  if ([...el("algorithmSelect").options].some((o) => o.value === rec.algorithm_id && !o.disabled)) {
+    el("algorithmSelect").value = rec.algorithm_id;
+    refreshOptions();
+  }
+  state.chain = [];
+  (rec.preprocessors || []).forEach((step) => {
+    const pid = typeof step === "string" ? step : step.id;
+    const pparams = typeof step === "object" && step.params ? step.params : {};
+    const entry = chainEntry(pid);
+    if (entry && entry.enabled) {
+      state.chain.push({ id: entry.id, params: { ...(entry.params || {}), ...pparams } });
+    }
+  });
+  renderChain();
+  renderParams();
+  if (rec.params && typeof rec.params === "object") {
+    applyParamValues(rec.params);
+  }
+  updateDataConfigSummary();
+  renderPipeline();
+  scheduleCodePreview(true);
+  await runExperiment();
+}
+
+async function runArenaCompare(pack = "fast") {
+  const spec = buildCurrentSpec();
+  const btnId = pack === "foundation" ? "arenaFoundationButton" : "arenaCompareButton";
+  const dsName = currentDataset()?.name || spec.dataset_id;
+  const packLabel = pack === "foundation" ? "Foundation Pack" : "Arena Compare";
+  const data = await submitRun(
+    "api/compare",
+    {
+      task: spec.task,
+      dataset_id: spec.dataset_id,
+      pack,
+      params: spec.params,
+      preprocessors: spec.preprocessors || [],
+      metrics: spec.metrics || [],
+    },
+    packLabel,
+    btnId,
+    `Running ${packLabel} on ${dsName}…`,
+    "Benchmarking multiple models under the exact same slice, split, and preprocessors."
+  );
+  if (!data || !Array.isArray(data.runs) || data.runs.length === 0) return;
+
+  const key = compareKeyFor(data.task, data.dataset?.id || spec.dataset_id);
+  const labelContext = `${data.dataset?.name || spec.dataset_id} (${data.task})`;
+  state.pinnedRuns = [];
+  state.pinnedKey = key;
+  state.pinnedLabel = labelContext;
+
+  data.runs.forEach((run) => {
+    const { baseLabel, label } = buildRunLabel(run, state.pinnedRuns);
+    state.pinnedRuns.push({
+      run_id: run.run_id || `arena-${Math.random().toString(36).slice(2, 8)}`,
+      key,
+      label,
+      baseLabel,
+      task: run.task,
+      dataset_id: run.dataset?.id || spec.dataset_id,
+      dataset_name: run.dataset?.name || spec.dataset_id,
+      preprocessors: (run.preprocessors || []).map((step) => step.name || step.id),
+      duration_ms: run.duration_ms,
+      metrics: { ...(run.metrics || {}) },
+      series: run.series,
+    });
+  });
+
+  state.result = data.runs[0];
+  renderResult(data.runs[0]);
+  const errNote = (data.errors || []).length
+    ? ` (${data.errors.length} skipped — optional deps missing)`
+    : "";
+  setCompareNotice(
+    `Arena ranked ${data.runs.length} models by ${data.primary_metric} (${data.direction}): #1 ${data.leaderboard?.[0]?.algorithm}${errNote}.`
+  );
+  setStatus(`Arena · ${data.runs.length} models (${data.duration_ms} ms)`, "ok");
+}
+
+async function runGridSweep() {
+  const p1 = (el("sweepParam1")?.value || "").trim();
+  const v1 = (el("sweepValues1")?.value || "").trim();
+  const p2 = (el("sweepParam2")?.value || "").trim();
+  const v2 = (el("sweepValues2")?.value || "").trim();
+  if (!p1 || !v1) {
+    renderError("Enter Param 1 and comma-separated Values 1 (e.g. degree = 1, 2, 3) to run a Grid Sweep.");
+    return;
+  }
+  const grid = { [p1]: v1 };
+  if (p2 && v2) grid[p2] = v2;
+  const spec = buildCurrentSpec();
+  const data = await submitRun(
+    "api/sweep",
+    {
+      task: spec.task,
+      dataset_id: spec.dataset_id,
+      algorithm_id: spec.algorithm_id,
+      params: spec.params,
+      preprocessors: spec.preprocessors || [],
+      grid,
+    },
+    "Sweeping",
+    "sweepButton",
+    `Sweeping ${Object.keys(grid).join(" × ")} for ${currentAlgorithm()?.name || spec.algorithm_id}…`,
+    "Evaluating every parameter combination on the active split."
+  );
+  if (!data) return;
+  state.result = data;
+  el("runMeta").textContent = `Sweep · ${data.algorithm?.name || spec.algorithm_id} · ${data.duration_ms} ms`;
+  renderMetrics(data.metrics);
+  renderTable(data.tables);
+  updateCompareControls();
+  renderChart();
+  updateEmptyOverlay();
+  el("logBlock").textContent = JSON.stringify(data, null, 2);
+  if (el("exportJsonButton")) el("exportJsonButton").disabled = false;
+  setStatus(`Sweep complete · ${data.duration_ms} ms`, "ok");
+}
+
+function exportRunSnapshotJson() {
+  const result = state.result;
+  if (!result || result.status !== "ok") return;
+  const envelope = {
+    api: "libraryts",
+    api_version: "1.0",
+    kind: "result",
+    status: "ok",
+    data: result,
+    error: null,
+  };
+  const task = (result.task || "run").replace(/[^a-z0-9_-]+/gi, "_");
+  const ds = (result.dataset?.id || "data").replace(/[^a-z0-9_-]+/gi, "_");
+  const filename = `libraryts_snapshot_${task}_${ds}_${result.run_id || "run"}.json`;
+  const blob = new Blob([JSON.stringify(envelope, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function renderMultiChannelPanel(result) {
+  const panel = el("multiChannelPanel");
+  const grid = el("multiChannelGrid");
+  if (!panel || !grid) return;
+  const previews = result?.series?.channel_previews || [];
+  if (previews.length <= 1) {
+    panel.hidden = true;
+    grid.innerHTML = "";
+    return;
+  }
+  const activeCh = result?.series?.active_channel;
+  panel.hidden = false;
+  grid.innerHTML = previews
+    .map((ch, idx) => {
+      const isTarget = ch.name === activeCh || ch.role === "target";
+      return `<button type="button" class="channel-card${isTarget ? " active" : ""}" data-channel-name="${escapeHtml(ch.name)}" title="Click to forecast ${escapeHtml(ch.name)} as target">
+        <div class="channel-card-head">
+          <span>${escapeHtml(ch.name)}</span>
+          <span class="channel-role ${isTarget ? "target" : "exog"}">${isTarget ? "TARGET" : "EXOG X"}</span>
+        </div>
+        <canvas class="channel-spark" id="chSpark_${idx}" width="180" height="36"></canvas>
+      </button>`;
+    })
+    .join("");
+
+  previews.forEach((ch, idx) => {
+    const c = el(`chSpark_${idx}`);
+    if (!c) return;
+    const vals = (ch.values || []).filter((v) => typeof v === "number" && Number.isFinite(v));
+    if (vals.length < 2) return;
+    const ctx = c.getContext("2d");
+    const cw = c.width;
+    const chH = c.height;
+    ctx.clearRect(0, 0, cw, chH);
+    const mn = Math.min(...vals);
+    const mx = Math.max(...vals);
+    const span = mx - mn || 1;
+    const isTarget = ch.name === activeCh || ch.role === "target";
+    ctx.beginPath();
+    ctx.strokeStyle = isTarget ? "#10a37f" : "#2563eb";
+    ctx.lineWidth = isTarget ? 1.8 : 1.3;
+    vals.forEach((v, i) => {
+      const x = 2 + (i / (vals.length - 1)) * (cw - 4);
+      const y = chH - 4 - ((v - mn) / span) * (chH - 8);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  });
+}
+
+function drawSweep1DChart(ctx, series, w, h) {
+  const pts = series.points || [];
+  const paramName = series.param || "param";
+  const metricName = series.metric || "Metric";
+  const dir = series.direction === "max" ? "higher is better" : "lower is better";
+  const bestVal = series.best_value;
+
+  const legendH = drawLegend(
+    ctx,
+    [[`${metricName} vs ${paramName} (${dir})`, "#2563eb"], ["best setting ★", "#10a37f"]],
+    w
+  );
+  const padL = 56;
+  const padR = 26;
+  const topY = legendH + 18;
+  const bottomY = h - 42;
+  const pw = Math.max(120, w - padL - padR);
+  const ph = Math.max(80, bottomY - topY);
+
+  const scores = pts.map((p) => p.score).filter((v) => typeof v === "number" && Number.isFinite(v));
+  if (!scores.length) {
+    drawLabel(ctx, "No successful sweep points to plot.", padL, topY + 24);
+    return;
+  }
+  const mn = Math.min(...scores);
+  const mx = Math.max(...scores);
+  const yPad = (mx - mn || 1) * 0.12;
+  const minY = mn - yPad;
+  const maxY = mx + yPad;
+  const ySpan = maxY - minY || 1;
+  const toX = (i) => padL + (pts.length === 1 ? pw / 2 : (i / (pts.length - 1)) * pw);
+  const toY = (v) => topY + ph - ((v - minY) / ySpan) * ph;
+
+  ctx.strokeStyle = "#e7e7e7";
+  ctx.strokeRect(padL, topY, pw, ph);
+
+  // Subtle horizontal gridlines
+  ctx.font = '10px ui-monospace, "SF Mono", Menlo, monospace';
+  for (let g = 0; g <= 4; g++) {
+    const gy = topY + (g / 4) * ph;
+    const gv = maxY - (g / 4) * ySpan;
+    ctx.strokeStyle = "#f2f2f2";
+    ctx.beginPath();
+    ctx.moveTo(padL, gy);
+    ctx.lineTo(padL + pw, gy);
+    ctx.stroke();
+    ctx.fillStyle = "#8e8e93";
+    ctx.fillText(formatValue(gv), 6, gy + 3);
+  }
+
+  // Curve
+  ctx.beginPath();
+  ctx.strokeStyle = "#2563eb";
+  ctx.lineWidth = 2.2;
+  let started = false;
+  pts.forEach((p, i) => {
+    if (typeof p.score !== "number") {
+      started = false;
+      return;
+    }
+    const px = toX(i);
+    const py = toY(p.score);
+    if (!started) {
+      ctx.moveTo(px, py);
+      started = true;
+    } else {
+      ctx.lineTo(px, py);
+    }
+  });
+  ctx.stroke();
+
+  // Points + value labels + x-ticks
+  pts.forEach((p, i) => {
+    const px = toX(i);
+    ctx.fillStyle = "#5f5f5f";
+    ctx.textAlign = "center";
+    ctx.fillText(String(p.x), px, bottomY + 16);
+    if (typeof p.score !== "number") return;
+    const py = toY(p.score);
+    const isBest = String(p.x) === String(bestVal);
+    ctx.fillStyle = isBest ? "#10a37f" : "#2563eb";
+    ctx.beginPath();
+    ctx.arc(px, py, isBest ? 6 : 4, 0, Math.PI * 2);
+    ctx.fill();
+    if (isBest) {
+      ctx.strokeStyle = "#0b7a5e";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+    ctx.fillStyle = isBest ? "#0b7a5e" : "#0d0d0d";
+    ctx.font = isBest ? '700 10.5px ui-monospace, "SF Mono", Menlo, monospace' : '10px ui-monospace, "SF Mono", Menlo, monospace';
+    ctx.fillText(`${formatValue(p.score)}${isBest ? " ★" : ""}`, px, Math.max(topY + 12, py - 9));
+  });
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#5f5f5f";
+  ctx.font = '600 11px system-ui';
+  ctx.fillText(paramName, padL + pw / 2 - 20, h - 8);
+}
+
+function drawSweep2DHeatmap(ctx, series, w, h) {
+  const xVals = series.x_values || [];
+  const yVals = series.y_values || [];
+  const matrix = series.matrix || [];
+  const metricName = series.metric || "Metric";
+  const dir = series.direction || "min";
+  const best = series.best || {};
+
+  const flat = matrix.flat().filter((v) => typeof v === "number" && Number.isFinite(v));
+  if (!flat.length || !xVals.length || !yVals.length) {
+    drawLabel(ctx, "No 2D sweep results available.", 32, 48);
+    return;
+  }
+  const mn = Math.min(...flat);
+  const mx = Math.max(...flat);
+  const span = mx - mn || 1;
+
+  const leftPad = 88;
+  const topPad = 42;
+  const rightPad = 24;
+  const bottomPad = 48;
+  const cw = (w - leftPad - rightPad) / xVals.length;
+  const ch = (h - topPad - bottomPad) / yVals.length;
+
+  drawLabel(
+    ctx,
+    `2D Grid Sweep · ${metricName} (${dir === "max" ? "higher" : "lower"} is better · green ★ = best)`,
+    leftPad,
+    22
+  );
+
+  for (let yi = 0; yi < yVals.length; yi++) {
+    for (let xi = 0; xi < xVals.length; xi++) {
+      const v = matrix[yi]?.[xi];
+      const rx = leftPad + xi * cw;
+      const ry = topPad + yi * ch;
+      if (typeof v !== "number" || !Number.isFinite(v)) {
+        ctx.fillStyle = "#f4f4f4";
+        ctx.fillRect(rx + 1, ry + 1, cw - 2, ch - 2);
+        continue;
+      }
+      // Normalized "goodness" in [0, 1] where 1 = best (emerald)
+      const goodness = dir === "max" ? (v - mn) / span : (mx - v) / span;
+      const r = Math.round(244 - goodness * 184);
+      const g = Math.round(244 - (1 - goodness) * 55);
+      const b = Math.round(244 - goodness * 116);
+      ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
+      ctx.fillRect(rx + 1, ry + 1, cw - 2, ch - 2);
+
+      const isBest =
+        String(xVals[xi]) === String(best[series.x_param]) &&
+        String(yVals[yi]) === String(best[series.y_param]);
+      if (isBest) {
+        ctx.strokeStyle = "#0b7a5e";
+        ctx.lineWidth = 2.5;
+        ctx.strokeRect(rx + 2, ry + 2, cw - 4, ch - 4);
+      }
+      ctx.fillStyle = goodness > 0.65 ? "#064e3b" : "#0d0d0d";
+      ctx.font = isBest ? '700 11.5px ui-monospace, "SF Mono", Menlo, monospace' : '11px ui-monospace, "SF Mono", Menlo, monospace';
+      ctx.textAlign = "center";
+      ctx.fillText(`${formatValue(v)}${isBest ? " ★" : ""}`, rx + cw / 2, ry + ch / 2 + 4);
+    }
+  }
+
+  ctx.fillStyle = "#5f5f5f";
+  ctx.font = '600 11px ui-monospace, "SF Mono", Menlo, monospace';
+  ctx.textAlign = "center";
+  xVals.forEach((xv, xi) => {
+    ctx.fillText(String(xv), leftPad + xi * cw + cw / 2, h - bottomPad + 16);
+  });
+  ctx.fillText(series.x_param || "param_1", leftPad + (w - leftPad - rightPad) / 2, h - 10);
+
+  ctx.textAlign = "right";
+  yVals.forEach((yv, yi) => {
+    ctx.fillText(String(yv), leftPad - 10, topPad + yi * ch + ch / 2 + 4);
+  });
+  ctx.textAlign = "left";
+  ctx.fillText(series.y_param || "param_2", 8, topPad - 10);
 }
 
 function currentPreprocessor() {

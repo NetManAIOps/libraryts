@@ -426,6 +426,43 @@ CASE_SPECS: list[dict] = [
         "dataset_summary": "Synthetic 2x2 panel (n_units=200, true_effect=-1.5)",
         "algorithm_summary": "Difference-in-Differences & Parallel-Trends Counterfactual",
     },
+    # Modern Evaluation, Probabilistic & Multi-Model Showcase
+    {
+        "id": "showcase-01-rolling-forecasting",
+        "lec": "showcase",
+        "notebook_rel": "showcase/01_rolling_window_forecasting.ipynb",
+        "orig_rel": None,
+        "task_key": "forecasting",
+        "dataset_summary": "load_airline() (70/30 split, fixed lookback L=36, H=12, S=6)",
+        "algorithm_summary": "DirectReductionForecaster(Ridge) — Fixed-Window Rolling Evaluation",
+    },
+    {
+        "id": "showcase-02-probabilistic-arena",
+        "lec": "showcase",
+        "notebook_rel": "showcase/02_probabilistic_intervals_and_arena.ipynb",
+        "orig_rel": None,
+        "task_key": "forecasting",
+        "dataset_summary": "load_airline() (train=132, h=12, 90% Prediction Intervals)",
+        "algorithm_summary": "90% Prediction Intervals (Conformal / Native) & Multi-Model Arena",
+    },
+    {
+        "id": "showcase-03-rolling-anomaly",
+        "lec": "showcase",
+        "notebook_rel": "showcase/03_rolling_anomaly_detection.ipynb",
+        "orig_rel": None,
+        "task_key": "anomaly_detection",
+        "dataset_summary": "sktime/datasets/data/yahoo/yahoo.csv[:480] (L=120, chunk H=80)",
+        "algorithm_summary": "SubPCA(win_len=16) — Rolling-Window Streaming Anomaly Detection",
+    },
+    {
+        "id": "showcase-04-kfold-classification",
+        "lec": "showcase",
+        "notebook_rel": "showcase/04_kfold_cv_classification.ipynb",
+        "orig_rel": None,
+        "task_key": "classification",
+        "dataset_summary": "load_unit_test() (42 series, Stratified 5-Fold CV)",
+        "algorithm_summary": "SummaryClassifier(RandomForest) — Stratified 5-Fold CV & Pooled OOF",
+    },
 ]
 
 
@@ -1136,7 +1173,169 @@ def render_all_figures() -> None:
     _style_ax(ax, f"Difference-in-Differences (DiD = {did_est:.2f}, true = -1.50)")
     ax.legend(loc="upper left"); fig.tight_layout(); _save_fig(fig, "lec9-05-did"); plt.close(fig)
 
+    render_showcase_figures()
     print(f"Rendered all {len(CASE_SPECS)} figures into {FIG_DIR}")
+
+
+def render_showcase_figures() -> None:
+    """Render the 4 modern evaluation / probabilistic / Arena / K-Fold showcase figures."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from arena import run_arena_compare
+    from runners import run_experiment
+
+    FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+    # 37. showcase-01-rolling-forecasting
+    res_rf = run_experiment({
+        "task": "forecasting",
+        "dataset_id": "airline",
+        "algorithm_id": "registered-forecasting-DirectReductionForecaster",
+        "params": {
+            "eval_mode": "rolling",
+            "rolling_window": 36,
+            "horizon": 12,
+            "rolling_stride": 6,
+            "test_fraction": 0.3,
+        },
+    })
+    pts = res_rf["series"]["points"]
+    wins = res_rf["series"]["windows"]
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(5.8, 3.6), gridspec_kw={"height_ratios": [2.3, 1.0]})
+    ax1.plot([p["x"] for p in pts], [p["actual"] for p in pts], color=INK, lw=1.4, label="Actual")
+    sel_i = min(2, len(wins) - 1)
+    active = wins[sel_i]
+    ax1.axvspan(active["context_start"], active["origin"], color=BLUE, alpha=0.11, label="Lookback L=36")
+    ax1.axvspan(active["origin"], active["origin"] + active["horizon"] - 1, color=GREEN, alpha=0.14, label="Forecast H=12")
+    for idx, wobj in enumerate(wins):
+        wx = list(range(wobj["origin"], wobj["origin"] + len(wobj["preds"])))
+        is_sel = idx == sel_i
+        ax1.plot(wx, wobj["preds"], color=GREEN if is_sel else TEAL, lw=2.0 if is_sel else 1.0, alpha=1.0 if is_sel else 0.35)
+    ax1.axvline(active["origin"], color=INK, ls="--", lw=1.0)
+    _style_ax(ax1, f"Rolling Forecast (L=36, H=12, {len(wins)}w · MAE={res_rf['metrics']['MAE']:.1f})")
+    ax1.legend(loc="upper left", fontsize=7.5, ncol=3)
+    maes = [wobj["mae"] for wobj in wins]
+    ax2.bar(range(1, len(wins) + 1), maes, color=[GREEN if i == sel_i else "#cbd5e1" for i in range(len(wins))], width=0.65)
+    ax2.axhline(np.mean(maes), color=AMBER, ls="--", lw=1.1)
+    ax2.set_xlabel("Window #", fontsize=8); ax2.set_ylabel("MAE", fontsize=8)
+    _style_ax(ax2, "Per-Window MAE")
+    fig.tight_layout(); _save_fig(fig, "showcase-01-rolling-forecasting"); plt.close(fig)
+
+    # 38. showcase-02-probabilistic-arena
+    res_pi = run_experiment({
+        "task": "forecasting",
+        "dataset_id": "airline",
+        "algorithm_id": "registered-forecasting-DirectReductionForecaster",
+        "params": {"horizon": 12, "pi_coverage": 0.9},
+    })
+    arena_res = run_arena_compare({
+        "task": "forecasting",
+        "dataset_id": "airline",
+        "algorithms": [
+            "registered-forecasting-DirectReductionForecaster",
+            "registered-forecasting-EnsembleForecaster",
+            "naive-seasonal-last",
+            "registered-forecasting-PolynomialTrendForecaster",
+        ],
+        "params": {"horizon": 12},
+    })
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(5.8, 3.6), gridspec_kw={"width_ratios": [1.55, 1.0]})
+    p_pts = res_pi["series"]["points"][-48:]
+    x_idx = np.arange(len(p_pts))
+    act = [p["actual"] for p in p_pts]
+    pred = [p["prediction"] for p in p_pts]
+    lo = [p.get("lower") for p in p_pts]
+    hi = [p.get("upper") for p in p_pts]
+    ax1.plot(x_idx, act, color=INK, lw=1.5, label="Actual")
+    pi_ix = [i for i, v in enumerate(pred) if v is not None]
+    ax1.plot(pi_ix, [pred[i] for i in pi_ix], color=GREEN, lw=2.0, label="Forecast")
+    if all(lo[i] is not None and hi[i] is not None for i in pi_ix):
+        ax1.fill_between(pi_ix, [lo[i] for i in pi_ix], [hi[i] for i in pi_ix], color=GREEN, alpha=0.18, label="90% PI")
+    _style_ax(ax1, "90% Prediction Interval")
+    ax1.legend(loc="upper left", fontsize=7.5)
+    lb = arena_res["leaderboard"]
+    short_names = {
+        "DirectReductionForecaster": "Direct Ridge",
+        "EnsembleForecaster": "Ensemble",
+        "NaiveForecaster": "Seasonal Naive",
+        "PolynomialTrendForecaster": "Poly Trend",
+    }
+    names = [short_names.get(row["algorithm"], row["algorithm"].replace("Forecaster", "")[:12]) for row in lb]
+    scores = [row["primary_score"] for row in lb]
+    colors = [GREEN if i == 0 else "#94a3b8" for i in range(len(lb))]
+    ax2.barh(names[::-1], scores[::-1], color=colors[::-1], height=0.55)
+    ax2.set_xlabel("MAE", fontsize=8)
+    _style_ax(ax2, "Arena Leaderboard ↓")
+    fig.tight_layout(); _save_fig(fig, "showcase-02-probabilistic-arena"); plt.close(fig)
+
+    # 39. showcase-03-rolling-anomaly
+    res_ad = run_experiment({
+        "task": "anomaly_detection",
+        "dataset_id": "yahoo",
+        "algorithm_id": "registered-anomaly_detection-SubPCA",
+        "params": {
+            "slice_start": 0,
+            "slice_end": 480,
+            "eval_mode": "rolling",
+            "train_fraction": 0.25,
+            "rolling_window": 120,
+            "rolling_step": 80,
+            "rolling_stride": 80,
+            "win_len": 16,
+        },
+    })
+    ad_pts = res_ad["series"]["points"]
+    ad_wins = res_ad["series"]["windows"]
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(5.8, 3.6), gridspec_kw={"height_ratios": [2.1, 1.0]})
+    ax1.plot([p["x"] for p in ad_pts], [p["value"] for p in ad_pts], color=INK, lw=1.2)
+    w0 = ad_wins[min(1, len(ad_wins) - 1)]
+    ax1.axvspan(w0["context_start"], w0["origin"], color=BLUE, alpha=0.11, label="Fit L=120")
+    ax1.axvspan(w0["origin"], w0["origin"] + w0["step"], color=GREEN, alpha=0.14, label="Score H=80")
+    px = [p["x"] for p in ad_pts if p.get("predicted_anomaly")]
+    py = [p["value"] for p in ad_pts if p.get("predicted_anomaly")]
+    ax1.scatter(px, py, color=RED, s=22, zorder=5, label="Detected")
+    gx = [p["x"] for p in ad_pts if p.get("actual_anomaly")]
+    gy = [p["value"] for p in ad_pts if p.get("actual_anomaly")]
+    if gx:
+        ax1.scatter(gx, gy, color=GREEN, marker="^", s=34, zorder=6, label="Ground truth")
+    _style_ax(ax1, f"Rolling Anomaly Detection · SubPCA ({len(ad_wins)}w)")
+    ax1.legend(loc="upper left", fontsize=7.2, ncol=2)
+    sc = res_ad["series"].get("stitched_scores") or []
+    if sc:
+        ax2.plot([p["x"] for p in sc], [p["score"] for p in sc], color=BLUE, lw=1.2)
+    ax2.set_xlabel("Time index", fontsize=8)
+    _style_ax(ax2, "Stitched Rolling Anomaly Score")
+    fig.tight_layout(); _save_fig(fig, "showcase-03-rolling-anomaly"); plt.close(fig)
+
+    # 40. showcase-04-kfold-classification
+    res_kf = run_experiment({
+        "task": "classification",
+        "dataset_id": "unit-test",
+        "algorithm_id": "summary-random-forest",
+        "params": {"split_mode": "kfold", "cv_folds": 5, "seed": 7, "n_estimators": 25},
+    })
+    folds = res_kf["series"]["folds"]
+    cm = np.asarray(res_kf["series"]["pooled_cm"]["matrix"], dtype=float)
+    labels = res_kf["series"]["pooled_cm"]["labels"]
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(5.8, 3.6), gridspec_kw={"width_ratios": [1.05, 1.25]})
+    ax1.imshow(cm, cmap="Greens", aspect="auto")
+    cm_max = float(np.max(cm)) or 1.0
+    for r in range(cm.shape[0]):
+        for c in range(cm.shape[1]):
+            val = cm[r, c]
+            txt_col = "#ffffff" if val > cm_max * 0.55 else INK
+            ax1.text(c, r, str(int(val)), ha="center", va="center", color=txt_col, fontsize=10.5, fontweight="bold")
+    ax1.set_xticks(range(len(labels))); ax1.set_xticklabels(labels)
+    ax1.set_yticks(range(len(labels))); ax1.set_yticklabels(labels)
+    ax1.set_xlabel("Pred", fontsize=8); ax1.set_ylabel("Actual", fontsize=8)
+    _style_ax(ax1, "Pooled OOF Matrix", grid=False)
+    accs = [f["accuracy"] for f in folds]
+    ax2.bar([f"F{f['fold_num']}" for f in folds], accs, color=[GREEN if a == max(accs) else BLUE for a in accs], width=0.58)
+    ax2.axhline(np.mean(accs), color=AMBER, ls="--", lw=1.2)
+    ax2.set_ylim(0, 1.12); ax2.set_ylabel("Accuracy", fontsize=8)
+    _style_ax(ax2, f"5-Fold Acc = {res_kf['metrics']['Accuracy']:.2f} ± {res_kf['metrics']['Accuracy ±']:.2f}")
+    fig.tight_layout(); _save_fig(fig, "showcase-04-kfold-classification"); plt.close(fig)
 
 
 def _extract_notebook_info(nb_path: Path) -> dict:

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LibraryTS · Playground Studio</title>
-  <link rel="stylesheet" href="styles.css?v=20261224c">
+  <link rel="stylesheet" href="styles.css?v=20261230a">
 </head>
 <body>
   <div id="progressBar" class="progress-bar" hidden><div class="progress-bar-inner"></div></div>
@@ -39,7 +39,19 @@
           <input id="datasetSearch" type="search" placeholder="Search datasets…" autocomplete="off" hidden>
           <select id="datasetSelect"></select>
         </label>
+        <label id="channelSelectWrap" hidden>Target channel
+          <select id="channelSelect"></select>
+        </label>
         <p class="micro-hint" id="compatHint"></p>
+        <button id="recommendButton" type="button" class="secondary small-btn recommend-btn" title="Diagnose dataset signal properties and recommend Top-3 pipelines">✦ Auto-Recommend Pipeline</button>
+        <div id="recommendDrawer" class="recommend-drawer" hidden>
+          <div class="recommend-head">
+            <span>Diagnosis &amp; Top-3 Pipelines</span>
+            <button id="closeRecommendBtn" type="button" class="dismiss-btn" aria-label="Close recommendations">×</button>
+          </div>
+          <ul id="recommendTraits" class="recommend-traits"></ul>
+          <div id="recommendList" class="recommend-list"></div>
+        </div>
       </div>
 
       <details id="dataConfigPanel" class="fold data-config-fold">
@@ -97,6 +109,7 @@
           <input id="showLegacyToggle" type="checkbox">
           <span id="legacyToggleText">Show legacy DevAD wrappers</span>
         </label>
+        <div id="subEstimatorBox" class="param-grid sub-estimator-box" hidden></div>
         <div class="param-grid" id="params"></div>
       </div>
 
@@ -177,8 +190,11 @@
                 <option value="segmentation">Segmentation &amp; Change-Point</option>
               </select>
             </label>
-            <label>CSV file <small>(value or timestamp,value[,label])</small>
+            <label>CSV file <small>(value or timestamp,value[,col2,...][,label])</small>
               <input id="csvUploadInput" type="file" accept=".csv">
+            </label>
+            <label>Target column <small>(optional, multivariate CSV)</small>
+              <input id="csvTargetCol" type="text" placeholder="auto (first numeric)" autocomplete="off">
             </label>
             <button id="uploadCsvButton" type="button" class="secondary">Upload &amp; Select</button>
           </div>
@@ -195,7 +211,26 @@
         </details>
 
         <details id="toolsPanel" class="fold">
-          <summary>Re-score · Analyze · Distances</summary>
+          <summary>Re-score · Analyze · Sweep · Distances</summary>
+          <div class="subpanel-block">
+            <p class="subpanel-title">Hyperparameter Grid Sweep</p>
+            <div class="mini-grid">
+              <label>Param 1
+                <input id="sweepParam1" type="text" placeholder="e.g. degree" autocomplete="off">
+              </label>
+              <label>Values 1 <small>(comma-sep)</small>
+                <input id="sweepValues1" type="text" placeholder="1, 2, 3" autocomplete="off">
+              </label>
+              <label>Param 2 <small>(optional)</small>
+                <input id="sweepParam2" type="text" placeholder="optional" autocomplete="off">
+              </label>
+              <label>Values 2 <small>(optional)</small>
+                <input id="sweepValues2" type="text" placeholder="optional" autocomplete="off">
+              </label>
+            </div>
+            <button id="sweepButton" type="button" class="secondary">Run Grid Sweep (1D/2D)</button>
+          </div>
+          <hr class="fold-sep">
           <p class="hint">Re-score the last run with extra metrics without refitting.</p>
           <button id="evaluateButton" type="button" class="secondary">Evaluate last run</button>
           <label>Analyzer
@@ -264,6 +299,13 @@
             <span id="cfgNameC">Stride S</span>
             <input id="studioRollingStride" type="number" min="1" step="1" placeholder="auto">
           </label>
+          <label class="inline-num-label" id="cfgLabelRefit" hidden>
+            <span>Strategy</span>
+            <select id="studioRollingRefit">
+              <option value="refit">Refit</option>
+              <option value="update">Update (No-Refit)</option>
+            </select>
+          </label>
           <span class="rolling-summary-pill" id="rollingSummaryBadge"></span>
         </div>
 
@@ -305,6 +347,15 @@
         <div class="split-studio-foot">
           <div class="split-readout" id="splitReadout"></div>
           <div class="view-start-controls" id="viewStartControls">
+            <label class="inline-num-label" id="piCoverageWrap" title="Probabilistic prediction interval coverage (native or split-conformal)" hidden>
+              PI
+              <select id="studioPiSelect">
+                <option value="0">Off</option>
+                <option value="0.8">80%</option>
+                <option value="0.9">90%</option>
+                <option value="0.95">95%</option>
+              </select>
+            </label>
             <label class="inline-num-label" title="Index where the Evaluation View curve begins displaying">
               Curve starts at
               <input id="chartStartInput" type="number" min="0" step="1" value="0">
@@ -331,6 +382,8 @@
           </div>
           <div class="eval-actions">
             <div class="run-meta" id="runMeta"></div>
+            <button id="arenaCompareButton" type="button" class="secondary small-btn arena-btn" title="Benchmark top models on this exact dataset &amp; split">⚡ Arena Compare</button>
+            <button id="arenaFoundationButton" type="button" class="secondary small-btn" title="Compare Zero-Shot Foundation Models (Chronos, TTM, TimesFM, Moment, TimeMoE)" hidden>Foundation Pack</button>
             <button id="pinCompareButton" type="button" class="secondary small-btn" disabled>+ Pin to Compare</button>
             <button id="clearCompareButton" type="button" class="secondary small-btn" hidden>Clear Compare</button>
           </div>
@@ -381,6 +434,14 @@
         </div>
       </section>
 
+      <section class="panel multi-channel-panel" id="multiChannelPanel" hidden>
+        <div class="section-head">
+          <h3>Multivariate Channels (Small Multiples)</h3>
+          <span class="compare-legend-hint">Click any channel to set as Target (remaining numeric columns act as Exogenous X)</span>
+        </div>
+        <div id="multiChannelGrid" class="multi-channel-grid"></div>
+      </section>
+
       <section class="metrics" id="metrics"></section>
 
       <section class="panel compare-panel" id="comparePanel" hidden>
@@ -415,13 +476,14 @@
       <pre id="codeBlock"></pre>
       <pre id="reportBlock" hidden></pre>
       <pre id="logBlock" hidden></pre>
-      <div class="exports">
+      <div class="exports exports-3">
         <a id="scriptLink" href="#" target="_blank" rel="noreferrer">Export .py</a>
         <a id="reportLink" href="#" target="_blank" rel="noreferrer">Export .md</a>
+        <button id="exportJsonButton" type="button" class="secondary" title="Download full run snapshot JSON (compatible with libraryts verify --from)" disabled>Export .json</button>
       </div>
     </aside>
   </main>
 
-  <script src="app.js?v=20261224c"></script>
+  <script src="app.js?v=20261230a"></script>
 </body>
 </html>

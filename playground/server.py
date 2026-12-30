@@ -236,7 +236,7 @@ def _handle_upload_dataset(spec: dict) -> dict:
             if candidate in lower_to_col:
                 label_col = lower_to_col[candidate]
                 break
-        skip_names = {"timestamp", "time", "date", "datetime", "ds", "index", "unnamed: 0"}
+        skip_names = {"timestamp", "time", "date", "datetime", "ds", "index", "unnamed: 0", "t", "step", "idx"}
         preferred = ("data", "value", "y", "target", "metric", "ot")
         for candidate in preferred:
             col = lower_to_col.get(candidate)
@@ -262,6 +262,12 @@ def _handle_upload_dataset(spec: dict) -> dict:
                     value_col = col
                     break
 
+    if label_col is None and not headerless:
+        pass
+    req_target = str(spec.get("target_col") or spec.get("target_column") or "").strip()
+    if req_target and not headerless and req_target in frame.columns and req_target != label_col:
+        value_col = req_target
+
     if value_col is None:
         raise PlaygroundError("Could not locate a numeric value column with at least 4 rows.")
 
@@ -271,6 +277,38 @@ def _handle_upload_dataset(spec: dict) -> dict:
     values = val_arr[valid_mask]
     if len(values) < 4:
         raise PlaygroundError("Uploaded CSV must contain at least 4 finite numeric values.")
+
+    # Capture all numeric channels (up to 20) for multivariate viewing & exogenous X
+    skip_cols = {"timestamp", "time", "date", "datetime", "ds", "index", "unnamed: 0", "t", "step", "idx"}
+    channel_matrix: dict[str, list[float]] = {}
+    channel_names: list[str] = []
+    for col in frame.columns:
+        if col == label_col:
+            continue
+        col_str = str(col).strip()
+        if not headerless and col != value_col and col_str.lower() in skip_cols:
+            continue
+        num_col = pd.to_numeric(frame.loc[valid_mask, col], errors="coerce")
+        if int(num_col.notna().sum()) >= max(4, int(len(values) * 0.5)):
+            filled = num_col.ffill().bfill().fillna(0.0).to_numpy(dtype=float)
+            name_key = f"col_{col}" if headerless else col_str
+            channel_names.append(name_key)
+            channel_matrix[name_key] = [float(v) for v in filled]
+            if len(channel_names) >= 20:
+                break
+    target_key = f"col_{value_col}" if headerless else str(value_col).strip()
+    if target_key not in channel_matrix:
+        channel_names.insert(0, target_key)
+        channel_matrix[target_key] = values.tolist()
+    elif channel_names[0] != target_key:
+        channel_names.remove(target_key)
+        channel_names.insert(0, target_key)
+
+    req_exog = spec.get("exog_cols")
+    if isinstance(req_exog, list):
+        exog_cols = [c for c in req_exog if c in channel_matrix and c != target_key]
+    else:
+        exog_cols = [c for c in channel_names if c != target_key]
 
     if label_col is not None:
         lab_series = pd.to_numeric(frame.loc[valid_mask, label_col], errors="coerce").fillna(0)
@@ -297,6 +335,8 @@ def _handle_upload_dataset(spec: dict) -> dict:
 
     if task == "forecasting":
         code = f"import pandas as pd\n\n{read_expr}\ny = {val_expr}"
+        if exog_cols and not headerless:
+            code += f"\nX = frame[{exog_cols!r}].astype(float).loc[y.index]"
     else:
         code = (
             "import numpy as np\n"
@@ -317,8 +357,12 @@ def _handle_upload_dataset(spec: dict) -> dict:
             "online": False,
             "rows": int(len(values)),
             "has_labels": bool(label_col is not None),
+            "channels": channel_names,
+            "target_col": target_key,
+            "exog_cols": exog_cols,
             "code": code,
             "values": values.tolist(),
+            "channel_matrix": channel_matrix,
             "labels": labels.tolist(),
         }
     )
@@ -326,6 +370,9 @@ def _handle_upload_dataset(spec: dict) -> dict:
         "status": "ok",
         "dataset": public_entry,
         "rows": int(len(values)),
+        "channels": channel_names,
+        "target_col": target_key,
+        "exog_cols": exog_cols,
         "code": code,
     }
 
@@ -445,6 +492,9 @@ def _dataset_info(dataset_id: str) -> dict:
         vals = ds.get("values") or ds.get("series") or []
         labs = ds.get("labels")
         info["length"] = int(len(vals))
+        if ds.get("channels"):
+            info["channels"] = list(ds["channels"])
+            info["n_vars"] = int(len(ds["channels"]))
         if labs is not None:
             info["positives"] = int(sum(1 for v in labs if v))
         info.update(_downsample_preview(vals, labs))
@@ -646,6 +696,10 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
             "/api/analyze",
             "/api/dist",
             "/api/evaluate",
+            "/api/recommend",
+            "/api/compare",
+            "/api/sweep",
+            "/api/verify",
             "/api/preview/code",
             "/api/datasets/synthetic",
             "/api/datasets/upload",
@@ -682,6 +736,27 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
             from analyzer import run_analysis
 
             return run_analysis(spec)
+        if path == "/api/recommend":
+            from recommender import recommend_pipeline
+
+            return recommend_pipeline(spec)
+        if path == "/api/compare":
+            from arena import run_arena_compare
+
+            return run_arena_compare(spec)
+        if path == "/api/sweep":
+            from arena import run_param_sweep
+
+            return run_param_sweep(spec)
+        if path == "/api/verify":
+            from verifier import verify_submission
+
+            saved = get_run(spec.get("run_id") or "") if spec.get("run_id") else None
+            return verify_submission(
+                run_data=spec.get("run_data") or saved,
+                spec=spec.get("spec"),
+                rubric=spec.get("rubric") or {},
+            )
         if path == "/api/dist":
             from domain_runners import distance_report
 

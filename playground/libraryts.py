@@ -187,6 +187,11 @@ def _load_spec(arg: str) -> dict:
             text = Path(arg[1:]).read_text(encoding="utf-8")
         except OSError as exc:
             raise UsageError(f"Cannot read spec file: {exc}") from exc
+    elif not arg.lstrip().startswith("{") and Path(arg).is_file():
+        try:
+            text = Path(arg).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise UsageError(f"Cannot read spec file: {exc}") from exc
     else:
         text = arg
     try:
@@ -732,6 +737,142 @@ def _main_check(args) -> int:
     return exit_code
 
 
+def _main_recommend(args) -> int:
+    from recommender import recommend_pipeline
+
+    envelope = _envelope("recommend")
+    try:
+        envelope["data"] = recommend_pipeline(
+            {"task": args.task, "dataset_id": args.dataset}
+        )
+    except UsageError as exc:
+        return _fail(envelope, sys.stdout, exc, "error", EXIT_USAGE)
+    except PlaygroundError as exc:
+        return _fail(envelope, sys.stdout, exc, "blocked", EXIT_BLOCKED)
+    except Exception as exc:
+        return _fail(envelope, sys.stdout, exc, "error", EXIT_ERROR)
+    _emit_json(sys.stdout, envelope)
+    return EXIT_OK
+
+
+def _build_pre_steps(pre_ids: list[str] | None, pre_params: list[str] | None) -> list[dict]:
+    if not pre_ids:
+        return []
+    step_params = _parse_step_kv_pairs(pre_params, len(pre_ids), "--pre-param")
+    return [{"id": pid, "params": step_params[i]} for i, pid in enumerate(pre_ids)]
+
+
+def _main_compare(args) -> int:
+    from arena import run_arena_compare
+
+    envelope = _envelope("compare")
+    try:
+        params = _parse_kv_pairs(args.param, "--param")
+        spec = {
+            "task": args.task or "forecasting",
+            "dataset_id": args.dataset,
+            "pack": args.pack or "fast",
+            "algorithms": args.algorithms,
+            "params": params,
+            "preprocessors": _build_pre_steps(args.preprocessor, args.pre_param),
+            "metrics": args.metric or [],
+        }
+        data = run_arena_compare(spec)
+        if args.out:
+            _write_json(args.out, {**envelope, "data": data})
+        if args.compact:
+            data = {k: v for k, v in data.items() if k != "runs"}
+        envelope["data"] = data
+    except UsageError as exc:
+        return _fail(envelope, sys.stdout, exc, "error", EXIT_USAGE)
+    except PlaygroundError as exc:
+        return _fail(envelope, sys.stdout, exc, "blocked", EXIT_BLOCKED)
+    except Exception as exc:
+        return _fail(envelope, sys.stdout, exc, "error", EXIT_ERROR)
+    _emit_json(sys.stdout, envelope)
+    return EXIT_OK
+
+
+def _main_sweep(args) -> int:
+    from arena import run_param_sweep
+
+    envelope = _envelope("sweep")
+    try:
+        grid = {}
+        for item in args.grid or []:
+            if "=" not in item:
+                raise UsageError(f"--grid expects KEY=v1,v2,... got {item!r}")
+            k, v = item.split("=", 1)
+            grid[k.strip()] = v.strip()
+        spec = {
+            "task": args.task or "forecasting",
+            "dataset_id": args.dataset,
+            "algorithm_id": args.algorithm,
+            "grid": grid,
+            "params": _parse_kv_pairs(args.param, "--param"),
+            "preprocessors": _build_pre_steps(args.preprocessor, args.pre_param),
+            "target_metric": args.metric,
+        }
+        data = run_param_sweep(spec)
+        if args.compact:
+            data = {k: v for k, v in data.items() if k not in ("series", "trials")}
+        envelope["data"] = data
+    except UsageError as exc:
+        return _fail(envelope, sys.stdout, exc, "error", EXIT_USAGE)
+    except PlaygroundError as exc:
+        return _fail(envelope, sys.stdout, exc, "blocked", EXIT_BLOCKED)
+    except Exception as exc:
+        return _fail(envelope, sys.stdout, exc, "error", EXIT_ERROR)
+    _emit_json(sys.stdout, envelope)
+    return EXIT_OK
+
+
+def _main_verify(args) -> int:
+    from verifier import verify_submission
+
+    envelope = _envelope("verify")
+    try:
+        rubric = _load_spec(args.rubric)
+        if args.from_file:
+            run_data = _load_result_file(args.from_file)
+            data = verify_submission(run_data=run_data, rubric=rubric)
+        else:
+            data = verify_submission(spec=_load_spec(args.spec), rubric=rubric)
+        envelope["data"] = data
+    except UsageError as exc:
+        return _fail(envelope, sys.stdout, exc, "error", EXIT_USAGE)
+    except PlaygroundError as exc:
+        return _fail(envelope, sys.stdout, exc, "blocked", EXIT_BLOCKED)
+    except Exception as exc:
+        return _fail(envelope, sys.stdout, exc, "error", EXIT_ERROR)
+    _emit_json(sys.stdout, envelope)
+    return EXIT_OK if data.get("passed") else EXIT_BLOCKED
+
+
+def _main_agent_eval(args) -> int:
+    from agent_benchmark import list_agent_suites, run_agent_benchmark
+
+    envelope = _envelope("agent_eval")
+    try:
+        if args.list_suites:
+            envelope["data"] = {"suites": list_agent_suites()}
+        else:
+            subs = _load_spec(args.submission) if args.submission else None
+            envelope["data"] = run_agent_benchmark(
+                suite=args.suite or "core",
+                agent=args.agent or "recommender",
+                submissions=subs,
+            )
+    except UsageError as exc:
+        return _fail(envelope, sys.stdout, exc, "error", EXIT_USAGE)
+    except PlaygroundError as exc:
+        return _fail(envelope, sys.stdout, exc, "blocked", EXIT_BLOCKED)
+    except Exception as exc:
+        return _fail(envelope, sys.stdout, exc, "error", EXIT_ERROR)
+    _emit_json(sys.stdout, envelope)
+    return EXIT_OK
+
+
 def _main_export(args) -> int:
     """Print raw code/report on stdout; JSON envelope on stderr for errors."""
     key = _EXPORT_KEYS[args.command]
@@ -1060,6 +1201,60 @@ def main(argv: list[str] | None = None) -> int:
     p_predict.add_argument("--compact", action="store_true", help="Like `run --compact`.")
     p_predict.add_argument("--out", metavar="FILE", help="Like `run --out`.")
 
+    p_rec = sub.add_parser(
+        "recommend",
+        help="Diagnose a dataset and recommend Top-3 (preprocessor + algorithm + params) pipelines.",
+    )
+    p_rec.add_argument("--task", help="Task id (inferred from dataset if omitted).")
+    p_rec.add_argument("--dataset", help="Dataset id (default: per-task default).")
+
+    p_cmp = sub.add_parser(
+        "compare",
+        help="Run a multi-model Arena comparison on the same dataset/split protocol and rank models.",
+    )
+    p_cmp.add_argument("--task", default="forecasting", help="Task id (default: forecasting).")
+    p_cmp.add_argument("--dataset", help="Dataset id.")
+    p_cmp.add_argument("--pack", default="fast", help="Curated pack: fast | foundation (default: fast).")
+    p_cmp.add_argument("--algorithms", help="Comma-separated algorithm ids (overrides --pack).")
+    p_cmp.add_argument("--preprocessor", action="append", help="Repeatable preprocessor id.")
+    p_cmp.add_argument("--pre-param", action="append", metavar="[STEP:]KEY=VALUE")
+    p_cmp.add_argument("--metric", action="append", metavar="ID")
+    p_cmp.add_argument("--param", action="append", metavar="KEY=VALUE")
+    p_cmp.add_argument("--compact", action="store_true", help="Keep leaderboard summary, drop full run payloads.")
+    p_cmp.add_argument("--out", metavar="FILE", help="Save full compare result JSON to FILE.")
+
+    p_swp = sub.add_parser(
+        "sweep",
+        help="Run a 1D or 2D hyperparameter grid sweep and return sensitivity scores + best params.",
+    )
+    p_swp.add_argument("--task", default="forecasting", help="Task id.")
+    p_swp.add_argument("--dataset", help="Dataset id.")
+    p_swp.add_argument("--algorithm", required=True, help="Algorithm id to sweep.")
+    p_swp.add_argument("--grid", action="append", required=True, metavar="KEY=v1,v2,...", help="Repeatable (1 or 2 params).")
+    p_swp.add_argument("--preprocessor", action="append")
+    p_swp.add_argument("--pre-param", action="append", metavar="[STEP:]KEY=VALUE")
+    p_swp.add_argument("--param", action="append", metavar="KEY=VALUE", help="Base fixed params.")
+    p_swp.add_argument("--metric", help="Target metric to optimize (default: task primary metric).")
+    p_swp.add_argument("--compact", action="store_true")
+
+    p_ver = sub.add_parser(
+        "verify",
+        help="Audit a saved run snapshot (--from) or spec (--spec) against a course/benchmark rubric.",
+    )
+    ver_src = p_ver.add_mutually_exclusive_group(required=True)
+    ver_src.add_argument("--from", dest="from_file", metavar="FILE", help="Saved run JSON from Studio or `run --out`.")
+    ver_src.add_argument("--spec", help="Spec JSON / @file / - to execute and verify.")
+    p_ver.add_argument("--rubric", required=True, help="Rubric JSON / @rubric.json / -.")
+
+    p_ae = sub.add_parser(
+        "agent-eval",
+        help="Run the Time-Series Agent Evaluation Harness across curated multi-task challenges.",
+    )
+    p_ae.add_argument("--suite", default="core", help="Challenge suite: core | rolling (default: core).")
+    p_ae.add_argument("--agent", default="recommender", choices=["recommender", "default"], help="Built-in baseline agent.")
+    p_ae.add_argument("--submission", help="Optional JSON / @file mapping challenge_id -> candidate spec.")
+    p_ae.add_argument("--list-suites", action="store_true", help="List available challenge suites.")
+
     args = parser.parse_args(argv)
     if args.command == "catalog":
         return _main_catalog(args)
@@ -1079,6 +1274,16 @@ def main(argv: list[str] | None = None) -> int:
         return _main_dist(args)
     if args.command == "predict":
         return _main_predict(args)
+    if args.command == "recommend":
+        return _main_recommend(args)
+    if args.command == "compare":
+        return _main_compare(args)
+    if args.command == "sweep":
+        return _main_sweep(args)
+    if args.command == "verify":
+        return _main_verify(args)
+    if args.command == "agent-eval":
+        return _main_agent_eval(args)
     if args.command == "fork":
         return _main_fork(args)
     if args.command == "check":

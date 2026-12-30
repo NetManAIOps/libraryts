@@ -3,12 +3,14 @@ name: libraryts-api
 description: LibraryTS API — CLI version of the LibraryTS Playground (NetManAIOps/libraryts Time Series Sandbox) for autoresearch harnesses and automated pipelines. Use when an external harness/agent needs to discover available tasks/algorithms/datasets, run time-series experiments (forecasting, classification, regression, clustering, anomaly detection, causal discovery), re-score runs with registry metrics, estimate series parameters, compute distance matrices, or export reproduction scripts and reports programmatically — one CLI command per call, stable JSON envelope, no HTTP server.
 ---
 
-# LibraryTS API — Unified 6-Task CLI (`libraryts`)
+# LibraryTS API — Unified 7-Task CLI (`libraryts`)
 
 Installing the package exposes **`libraryts`** (`playground.libraryts:main`,
 also runnable directly as `python playground/libraryts.py`) — the **unified
-6-task headless CLI** with zero extra dependencies beyond core `sktime` and full
-parity with the Playground web UI.
+7-task headless CLI** with zero extra dependencies beyond core `sktime` and full
+parity with the Playground web UI (including `segmentation`, universal rolling
+windows, K-Fold CV, probabilistic intervals, auto-recommend, Arena compare,
+grid sweep, anti-leakage verification, and agent-eval suites).
 
 > **CLI entry points:**
 > - `libraryts` (`playground.libraryts:main`): unified 6-task JSON-envelope CLI
@@ -34,6 +36,11 @@ code with identical results:
 | (re-score a run)            | `libraryts.py evaluate (--from run.json \| --spec '<json>') --metric M [--metric M2]` |
 | (parameter estimation)      | `libraryts.py analyze --algorithm seasonality-acf --dataset airline [--param k=v]` |
 | (pairwise distances)        | `libraryts.py dist --dataset unit-test --metric dtw [--metric scipy:cosine] [--max-instances 50]` |
+| `POST /api/recommend`       | `libraryts.py recommend --task forecasting --dataset airline` |
+| `POST /api/compare`         | `libraryts.py compare --task forecasting --dataset airline [--pack fast\|foundation] [--algorithms a,b] [--compact]` |
+| `POST /api/sweep`           | `libraryts.py sweep --task forecasting --dataset airline --algorithm A --grid k1=v1,v2 [--grid k2=u1,u2]` |
+| `POST /api/verify`          | `libraryts.py verify (--from run.json \| --spec '<json>') --rubric rubric.json` |
+| (agent benchmark suite)     | `libraryts.py agent-eval [--suite core\|rolling] [--agent recommender\|default] [--submissions specs.json]` |
 | (predict/detect aliases)    | `libraryts.py predict --model-id X` / `libraryts.py detect --model-id X` (= `run --model-id`) |
 
 `fork` materializes any enabled catalog algorithm as an editable single-file
@@ -77,7 +84,7 @@ never run discovery.
 {
   "api": "libraryts",
   "api_version": "1.0",
-  "kind": "catalog" | "result" | "train" | "fork" | "check" | "evaluate" | "analyze" | "dist",
+  "kind": "catalog" | "result" | "train" | "fork" | "check" | "evaluate" | "analyze" | "dist" | "recommend" | "compare" | "sweep" | "verify" | "agent_eval",
   "status": "ok" | "blocked" | "error",
   "data": { ... } | null,
   "error": null | "message"

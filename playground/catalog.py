@@ -41,6 +41,10 @@ EVAL_PARAMS = {
         "eval_mode",
         "rolling_window",
         "rolling_stride",
+        "rolling_refit",
+        "pi_coverage",
+        "channel",
+        "exog_columns",
         "test_fraction",
         "train_fraction",
         "test_start_fraction",
@@ -86,6 +90,7 @@ EVAL_PARAMS = {
         "rolling_window",
         "rolling_step",
         "rolling_stride",
+        "channel",
     },
     "segmentation": {
         "slice_start",
@@ -93,6 +98,7 @@ EVAL_PARAMS = {
         "eval_mode",
         "rolling_window",
         "rolling_stride",
+        "channel",
     },
     "causal": {
         "slice_start",
@@ -123,6 +129,12 @@ EVAL_PARAM_SPECS = {
          "help": "Rolling mode lookback window L (e.g. 36 = fixed 36-step input; 0/blank = expanding window or model seq_len)"},
         {"name": "rolling_stride", "group": "split", "type": "int", "default": None,
          "help": "Rolling mode step size S between origins (blank = horizon for non-overlapping, or 1 for batched LTSF models)"},
+        {"name": "rolling_refit", "group": "split", "type": "choice", "choices": ["refit", "update"], "default": "refit",
+         "help": "Rolling mode strategy: refit = fit each window fresh; update = fit once and incrementally update without refit"},
+        {"name": "pi_coverage", "group": "eval", "type": "choice", "choices": ["0", "0.8", "0.9", "0.95"], "default": "0",
+         "help": "Prediction interval coverage (0 = off; 0.8/0.9/0.95 = native predict_interval or conformal residual band)"},
+        {"name": "channel", "group": "eval", "type": "str", "default": "",
+         "help": "Target channel index or column name for multivariate datasets (blank = first channel)"},
         {"name": "test_fraction", "group": "split", "type": "float", "default": None,
          "help": "Fraction of rows held out for test (e.g. 0.2 = 80/20 split; works in all eval modes)"},
         {"name": "train_fraction", "group": "split", "type": "float", "default": None,
@@ -2950,13 +2962,14 @@ def get_enabled_algorithm(algorithm_id: str) -> dict | None:
         if item["id"] in candidate_ids and item.get("enabled"):
             return item
     # Bundled snapshot fast-path: resolves all 300+ registered estimators in <20 ms
-    # without triggering a 45s cold sktime registry walk.
+    # without triggering a 45s cold sktime registry walk. If a snapshot entry is
+    # already known-disabled by live find_spec checks, return None immediately.
     if _DISCOVERED_CACHE is None:
         hydrated = _hydrate_snapshot_algorithms()
         if hydrated is not None:
             for item in hydrated:
-                if item["id"] in candidate_ids and item.get("enabled"):
-                    return item
+                if item["id"] in candidate_ids:
+                    return item if item.get("enabled") else None
     if algorithm_id.startswith("user-"):
         from user_algos import get_user_algorithm
 

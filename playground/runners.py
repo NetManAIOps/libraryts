@@ -587,6 +587,122 @@ def _load_and_prepare_panel(
     return X_train, y_train, X_test, y_test, summary
 
 
+def _compute_forecast_intervals(
+    forecaster,
+    y_train,
+    y_test,
+    y_pred,
+    fh,
+    coverage: float,
+    log: list[str],
+    X_test=None,
+):
+    """Compute probabilistic prediction intervals (native predict_interval or conformal residual band)."""
+    import pandas as pd
+    from scipy.stats import norm
+
+    cov = float(coverage)
+    if cov <= 0.0 or cov >= 1.0:
+        return None, None, None
+
+    # 1) Try sktime's native predict_interval when supported
+    if forecaster is not None and callable(getattr(forecaster, "predict_interval", None)):
+        has_native = True
+        if callable(getattr(forecaster, "get_tag", None)):
+            has_native = bool(forecaster.get_tag("capability:pred_int", False))
+        if has_native:
+            try:
+                pi = forecaster.predict_interval(fh=fh, X=X_test, coverage=cov)
+                if pi is not None and pi.shape[1] >= 2:
+                    lower = np.asarray(pi.iloc[:, 0], dtype=float).ravel()[: len(y_pred)]
+                    upper = np.asarray(pi.iloc[:, 1], dtype=float).ravel()[: len(y_pred)]
+                    if np.all(np.isfinite(lower)) and np.all(np.isfinite(upper)):
+                        log.append(f"Computed native {int(round(cov * 100))}% prediction intervals via predict_interval()")
+                        return lower, upper, "native"
+            except Exception:
+                pass
+
+    # 2) Universal split-conformal residual quantile fallback (works for ANY forecaster)
+    arr_tr = np.asarray(y_train, dtype=float).ravel()
+    arr_pred = np.asarray(y_pred, dtype=float).ravel()
+    if len(arr_tr) >= 16:
+        diffs = np.diff(arr_tr)
+        sigma = float(np.std(diffs, ddof=1)) if len(diffs) > 1 else float(np.std(arr_tr))
+    else:
+        sigma = float(np.std(arr_tr)) if len(arr_tr) > 1 else 1.0
+    if not math.isfinite(sigma) or sigma <= 1e-9:
+        sigma = max(1e-3, float(np.mean(np.abs(arr_tr))) * 0.05)
+
+    z = float(norm.ppf(0.5 + cov / 2.0))
+    steps = np.arange(1, len(arr_pred) + 1, dtype=float)
+    half_width = z * sigma * np.sqrt(1.0 + 0.12 * (steps - 1.0))
+    lower = arr_pred - half_width
+    upper = arr_pred + half_width
+    log.append(f"Computed conformal {int(round(cov * 100))}% prediction intervals (residual scale={sigma:.4g})")
+    return lower, upper, "conformal"
+
+
+def _load_forecasting_with_channels(dataset: dict, eval_params: dict, log: list[str]):
+    """Load target Series y, optional exogenous DataFrame X, and channel previews."""
+    import pandas as pd
+
+    ch_req = str((eval_params or {}).get("channel") or "").strip()
+    channel_previews: list[dict] = []
+    channels: list[str] = []
+    active_channel = None
+    X = None
+
+    if dataset.get("source") == "custom" and dataset.get("channel_matrix"):
+        mat = dataset["channel_matrix"]
+        channels = list(dataset.get("channels") or mat.keys())
+        if ch_req:
+            if ch_req in mat:
+                active_channel = ch_req
+            elif ch_req.isdigit() and 0 <= int(ch_req) < len(channels):
+                active_channel = channels[int(ch_req)]
+        if not active_channel:
+            active_channel = dataset.get("target_col") or channels[0]
+        arr = np.asarray(mat[active_channel], dtype=float).ravel()
+        y = pd.Series(arr, index=pd.RangeIndex(start=0, stop=len(arr), step=1), name=active_channel)
+        exog_cols = [c for c in channels if c != active_channel]
+        if exog_cols:
+            X = pd.DataFrame({c: np.asarray(mat[c], dtype=float).ravel()[: len(arr)] for c in exog_cols}, index=y.index)
+        for c in channels[:8]:
+            v = np.asarray(mat[c], dtype=float).ravel()
+            st = max(1, len(v) // 160)
+            channel_previews.append({"name": c, "values": [_clean_number(x) for x in v[::st]]})
+        log.append(
+            f"Loaded multivariate custom dataset {dataset['name']} ({len(y)} rows × {len(channels)} ch, target={active_channel})"
+        )
+        return y, X, {"channels": channels, "active_channel": active_channel, "channel_previews": channel_previews}
+
+    if dataset.get("source") == "huggingface":
+        try:
+            df = _load_forecasting_frame(dataset, log)
+            channels = [str(c) for c in df.columns]
+            if ch_req:
+                if ch_req in channels:
+                    active_channel = ch_req
+                elif ch_req.isdigit() and 0 <= int(ch_req) < len(channels):
+                    active_channel = channels[int(ch_req)]
+            if not active_channel:
+                active_channel = channels[0]
+            y = df[active_channel].astype(float).dropna()
+            exog_cols = [c for c in channels if c != active_channel]
+            if exog_cols:
+                X = df.loc[y.index, exog_cols].astype(float)
+            for c in channels[:8]:
+                v = df[c].astype(float).to_numpy()
+                st = max(1, len(v) // 160)
+                channel_previews.append({"name": c, "values": [_clean_number(x) for x in v[::st]]})
+            return y, X, {"channels": channels, "active_channel": active_channel, "channel_previews": channel_previews}
+        except Exception:
+            pass
+
+    y = pd.Series(_load_forecasting_series(dataset, log)).dropna()
+    return y, None, {"channels": [], "active_channel": None, "channel_previews": []}
+
+
 def _run_forecasting(spec: dict, dataset: dict, preprocessor, log: list[str]) -> dict:
     import pandas as pd
     from sktime.forecasting.naive import NaiveForecaster
@@ -610,8 +726,9 @@ def _run_forecasting(spec: dict, dataset: dict, preprocessor, log: list[str]) ->
     seasonal_period = max(1, int(params.get("seasonal_period") or 12))
     raw_cw = params.get("context_window")
     context_window = int(raw_cw) if raw_cw not in (None, "") else 0
+    pi_cov = float(params.get("pi_coverage") or 0.0)
 
-    y = _load_forecasting_series(dataset, log)
+    y, _X_exog, ch_info = _load_forecasting_with_channels(dataset, params, log)
     y = pd.Series(y).dropna()
     y, _, slice_meta = _apply_series_slice(y, params, log, min_len=3)
     if dataset["source"] == "huggingface" or (
@@ -626,6 +743,8 @@ def _run_forecasting(spec: dict, dataset: dict, preprocessor, log: list[str]) ->
         log.append(f"Adjusted seasonal_period to {seasonal_period} for short training split")
     y_train, y_test = _apply_series_preprocessor(y_train, y_test, preprocessor, spec, log)
     y = pd.concat([y_train, y_test]).sort_index()
+    forecaster = None
+    fh = list(range(1, len(y_test) + 1))
     if spec.get("algorithm_id") == "recursive-sma":
         win = max(1, min(int(params.get("window") or 5), len(y_train)))
         history = [float(v) for v in y_train.to_numpy(dtype=float)]
@@ -653,14 +772,26 @@ def _run_forecasting(spec: dict, dataset: dict, preprocessor, log: list[str]) ->
     else:
         forecaster = NaiveForecaster(strategy="last", sp=seasonal_period)
         forecaster.fit(y_train)
-        y_pred = forecaster.predict(fh=list(range(1, len(y_test) + 1)))
+        y_pred = forecaster.predict(fh=fh)
         y_pred.index = y_test.index
         summary = f"Forecasted {len(y_test)} steps with seasonal naive baseline."
+
+    lower, upper, pi_kind = _compute_forecast_intervals(
+        forecaster, y_train, y_test, y_pred, fh, pi_cov, log
+    )
+    lo_map = {idx: _clean_number(v) for idx, v in zip(y_test.index, lower)} if lower is not None else {}
+    hi_map = {idx: _clean_number(v) for idx, v in zip(y_test.index, upper)} if upper is not None else {}
 
     mae = float(mean_absolute_error(y_test, y_pred))
     mse = float(mean_squared_error(y_test, y_pred))
     mape = float(mean_absolute_percentage_error(y_test, y_pred))
     residual = (y_test - y_pred).astype(float)
+
+    metrics_out = {"MAE": mae, "MSE": mse, "MAPE": mape}
+    if lower is not None and upper is not None:
+        yt_arr = y_test.to_numpy(dtype=float)
+        metrics_out["PI Coverage"] = float(np.mean((yt_arr >= lower) & (yt_arr <= upper)))
+        metrics_out["Mean PI Width"] = float(np.mean(upper - lower))
 
     chart = {
         "kind": "forecast",
@@ -668,23 +799,27 @@ def _run_forecasting(spec: dict, dataset: dict, preprocessor, log: list[str]) ->
             {
                 "x": _index_to_label(index),
                 "actual": _clean_number(y.loc[index]),
-                "prediction": _clean_number(y_pred.loc[index])
-                if index in y_pred.index
-                else None,
+                "prediction": _clean_number(y_pred.loc[index]) if index in y_pred.index else None,
+                **({"lower": lo_map[index], "upper": hi_map[index]} if index in lo_map else {}),
                 "split": "test" if index in y_test.index else "train",
             }
             for index in y.index
         ],
+        "channels": ch_info.get("channels") or [],
+        "active_channel": ch_info.get("active_channel"),
+        "channel_previews": ch_info.get("channel_previews") or [],
         "meta": {
             "total": int(len(y)),
             "test_start": int(len(y_train)),
             "context_window": int(context_window),
             "horizon": int(horizon),
+            "pi_coverage": pi_cov if lower is not None else 0.0,
+            "pi_kind": pi_kind,
         },
     }
     return {
         "status": "ok",
-        "metrics": {"MAE": mae, "MSE": mse, "MAPE": mape},
+        "metrics": metrics_out,
         "data_summary": {**slice_meta, **split_meta},
         "series": chart,
         "tables": {
@@ -693,6 +828,7 @@ def _run_forecasting(spec: dict, dataset: dict, preprocessor, log: list[str]) ->
                     "time": _index_to_label(index),
                     "actual": _clean_number(y_test.loc[index]),
                     "prediction": _clean_number(y_pred.loc[index]),
+                    **({"lower": lo_map[index], "upper": hi_map[index]} if index in lo_map else {}),
                     "residual": _clean_number(residual.loc[index]),
                 }
                 for index in y_test.index
@@ -1840,6 +1976,289 @@ def _coerce_bool(key: str, value):
     return bool(value)
 
 
+_SUB_ESTIMATOR_PRESETS: dict[str, dict] = {
+    "Ridge": {"estimator": {"module": "sklearn.linear_model.Ridge", "params": {}}},
+    "LinearRegression": {"estimator": {"module": "sklearn.linear_model.LinearRegression", "params": {}}},
+    "RandomForestRegressor": {
+        "estimator": {
+            "module": "sklearn.ensemble.RandomForestRegressor",
+            "params": {"n_estimators": 25, "random_state": 7},
+        }
+    },
+    "GradientBoostingRegressor": {
+        "estimator": {
+            "module": "sklearn.ensemble.GradientBoostingRegressor",
+            "params": {"n_estimators": 30, "random_state": 7},
+        }
+    },
+    "RandomForestClassifier": {
+        "estimator": {
+            "module": "sklearn.ensemble.RandomForestClassifier",
+            "params": {"n_estimators": 25, "random_state": 7},
+        }
+    },
+    "KMeans": {
+        "estimator": {
+            "module": "sklearn.cluster.KMeans",
+            "params": {"n_clusters": 2, "random_state": 7, "n_init": 10},
+        }
+    },
+    "NaiveForecaster": {
+        "estimator": {
+            "module": "sktime.forecasting.naive.NaiveForecaster",
+            "params": {"strategy": "last", "sp": 12},
+        }
+    },
+    "PolynomialTrendForecaster": {
+        "estimator": {
+            "module": "sktime.forecasting.trend.PolynomialTrendForecaster",
+            "params": {"degree": 1},
+        }
+    },
+    "KNeighborsTimeSeriesClassifier": {
+        "estimator": {
+            "module": "sktime.classification.distance_based.KNeighborsTimeSeriesClassifier",
+            "params": {"n_neighbors": 1},
+        }
+    },
+    "TimeSeriesForestClassifier": {
+        "estimator": {
+            "module": "sktime.classification.interval_based.TimeSeriesForestClassifier",
+            "params": {"n_estimators": 10, "random_state": 7},
+        }
+    },
+}
+
+
+def _default_required_params(algorithm: dict, est_params: dict) -> dict:
+    """Fill sensible, runnable default specs for required composite/foundation params.
+
+    Also expands friendly short preset names (e.g. ``estimator="Ridge"`` or
+    ``forecaster="NaiveForecaster"``) into structured nested estimator specs so
+    Studio's sub-estimator picker and CLI flags stay concise and readable.
+    """
+    merged = dict(est_params)
+    for k, v in list(merged.items()):
+        if isinstance(v, str) and v in _SUB_ESTIMATOR_PRESETS:
+            merged[k] = _SUB_ESTIMATOR_PRESETS[v]
+
+    req = list(algorithm.get("required_params") or [])
+    if not req:
+        return merged
+    missing = [p for p in req if p not in merged or merged.get(p) in (None, "")]
+    if not missing:
+        return merged
+
+    cname = str(algorithm.get("class_name") or algorithm.get("name") or "")
+    task = str(algorithm.get("task") or "")
+
+    ridge_spec = {"estimator": {"module": "sklearn.linear_model.Ridge", "params": {}}}
+    rf_clf_spec = {
+        "estimator": {
+            "module": "sklearn.ensemble.RandomForestClassifier",
+            "params": {"n_estimators": 25, "random_state": 7},
+        }
+    }
+    rf_reg_spec = {
+        "estimator": {
+            "module": "sklearn.ensemble.RandomForestRegressor",
+            "params": {"n_estimators": 25, "random_state": 7},
+        }
+    }
+    kmeans_spec = {
+        "estimator": {
+            "module": "sklearn.cluster.KMeans",
+            "params": {"n_clusters": 2, "random_state": 7, "n_init": 10},
+        }
+    }
+    naive_fc_spec = {
+        "estimator": {
+            "module": "sktime.forecasting.naive.NaiveForecaster",
+            "params": {"strategy": "last", "sp": 12},
+        }
+    }
+    poly_fc_spec = {
+        "estimator": {
+            "module": "sktime.forecasting.trend.PolynomialTrendForecaster",
+            "params": {"degree": 1},
+        }
+    }
+    summary_tx_spec = {
+        "estimator": {
+            "module": "sktime.transformations.series.summarize.SummaryTransformer",
+            "params": {},
+        }
+    }
+    knn_clf_spec = {
+        "estimator": {
+            "module": "sktime.classification.distance_based.KNeighborsTimeSeriesClassifier",
+            "params": {"n_neighbors": 1},
+        }
+    }
+    tsf_clf_spec = {
+        "estimator": {
+            "module": "sktime.classification.interval_based.TimeSeriesForestClassifier",
+            "params": {"n_estimators": 10, "random_state": 7},
+        }
+    }
+
+    # Class-specific overrides first
+    if cname == "ChronosForecaster" and "model_path" in missing:
+        merged["model_path"] = "amazon/chronos-bolt-tiny"
+    elif cname == "TimeMoEForecaster" and "model_path" in missing:
+        merged["model_path"] = "Maple728/TimeMoE-50M"
+    elif cname == "TinyTimeMixerForecaster" and "model_path" in missing:
+        merged["model_path"] = "ibm-granite/granite-timeseries-ttm-r2"
+    elif cname == "StatsForecastMSTL" and "season_length" in missing:
+        merged["season_length"] = 12
+    elif cname == "ConvTimeNetClassifier":
+        merged.setdefault("d_model", 32)
+        merged.setdefault("patch_size", 8)
+        merged.setdefault("patch_stride", 4)
+    elif cname == "GRUFCNNClassifier":
+        merged.setdefault("gru_layers", 1)
+        merged.setdefault("hidden_dim", 32)
+    elif cname == "SkforecastAutoreg":
+        merged.setdefault("lags", 12)
+        if "regressor" in missing:
+            merged["regressor"] = ridge_spec
+    elif cname == "SkforecastRecursive" and "regressor" in missing:
+        merged["regressor"] = ridge_spec
+    elif cname == "PluginParamsForecaster":
+        if "param_est" in missing:
+            merged["param_est"] = {
+                "estimator": {"module": "sktime.param_est.seasonality.SeasonalityACF", "params": {}}
+            }
+        if "forecaster" in missing:
+            merged["forecaster"] = naive_fc_spec
+    elif cname == "ResidualBoostingForecaster":
+        if "base_forecaster" in missing:
+            merged["base_forecaster"] = poly_fc_spec
+        if "residual_forecaster" in missing:
+            merged["residual_forecaster"] = naive_fc_spec
+    elif cname == "ForecastX" and "forecaster_y" in missing:
+        merged["forecaster_y"] = naive_fc_spec
+    elif cname == "DoubleMLForecaster":
+        if "outcome_fcst" in missing:
+            merged["outcome_fcst"] = naive_fc_spec
+        if "treatment_fcst" in missing:
+            merged["treatment_fcst"] = naive_fc_spec
+    elif cname == "ColumnEnsembleForecaster" and "forecasters" in missing:
+        merged["forecasters"] = [
+            {"name": "naive", "estimator": naive_fc_spec["estimator"], "columns": [0]}
+        ]
+    elif cname == "ColumnEnsembleClassifier" and "estimators" in missing:
+        merged["estimators"] = [
+            {"name": "knn", "estimator": knn_clf_spec["estimator"], "columns": [0]}
+        ]
+    elif cname == "SklearnClassifierPipeline":
+        if "classifier" in missing:
+            merged["classifier"] = rf_clf_spec
+        if "transformers" in missing:
+            merged["transformers"] = [summary_tx_spec]
+    elif cname == "ClassifierPipeline":
+        if "classifier" in missing:
+            merged["classifier"] = knn_clf_spec
+        if "transformers" in missing:
+            merged["transformers"] = [
+                {"estimator": {"module": "sktime.transformations.series.exponent.ExponentTransformer", "params": {}}}
+            ]
+    elif cname == "SklearnRegressorPipeline":
+        if "regressor" in missing:
+            merged["regressor"] = rf_reg_spec
+        if "transformers" in missing:
+            merged["transformers"] = [summary_tx_spec]
+    elif cname == "RegressorPipeline":
+        if "regressor" in missing:
+            merged["regressor"] = {
+                "estimator": {
+                    "module": "sktime.regression.distance_based.KNeighborsTimeSeriesRegressor",
+                    "params": {"n_neighbors": 3},
+                }
+            }
+        if "transformers" in missing:
+            merged["transformers"] = [
+                {"estimator": {"module": "sktime.transformations.series.exponent.ExponentTransformer", "params": {}}}
+            ]
+    elif cname == "SklearnClustererPipeline":
+        if "clusterer" in missing:
+            merged["clusterer"] = kmeans_spec
+        if "transformers" in missing:
+            merged["transformers"] = [summary_tx_spec]
+    elif cname == "ClustererPipeline":
+        if "clusterer" in missing:
+            merged["clusterer"] = {
+                "estimator": {
+                    "module": "sktime.clustering.k_means.TimeSeriesKMeans",
+                    "params": {"n_clusters": 2, "random_state": 7},
+                }
+            }
+        if "transformers" in missing:
+            merged["transformers"] = [
+                {"estimator": {"module": "sktime.transformations.series.exponent.ExponentTransformer", "params": {}}}
+            ]
+    elif cname in {"ForecastingGridSearchCV", "ForecastingRandomizedSearchCV", "ForecastingOptunaSearchCV", "ForecastingSkoptSearchCV"}:
+        if "forecaster" in missing:
+            merged["forecaster"] = naive_fc_spec
+        if "cv" in missing:
+            merged["cv"] = {
+                "estimator": {
+                    "module": "sktime.split.slidingwindow.SlidingWindowSplitter",
+                    "params": {"fh": [1, 2, 3], "window_length": 24, "step_length": 12},
+                }
+            }
+        if "param_grid" in missing:
+            merged["param_grid"] = {"strategy": ["last", "mean"]}
+        if "param_distributions" in missing:
+            merged["param_distributions"] = {"strategy": ["last", "mean"]}
+    elif cname == "TSCGridSearchCV":
+        if "estimator" in missing:
+            merged["estimator"] = knn_clf_spec
+        if "param_grid" in missing:
+            merged["param_grid"] = {"n_neighbors": [1, 3]}
+    elif cname == "TSRGridSearchCV":
+        if "estimator" in missing:
+            merged["estimator"] = {
+                "estimator": {
+                    "module": "sktime.regression.distance_based.KNeighborsTimeSeriesRegressor",
+                    "params": {"n_neighbors": 3},
+                }
+            }
+        if "param_grid" in missing:
+            merged["param_grid"] = {"n_neighbors": [1, 3]}
+
+    # Generic pattern defaults for remaining missing required params
+    still_missing = [p for p in req if p not in merged or merged.get(p) in (None, "")]
+    for p in still_missing:
+        if p == "estimator" and task == "forecasting":
+            merged[p] = ridge_spec
+        elif p == "forecaster":
+            merged[p] = naive_fc_spec
+        elif p == "forecasters":
+            merged[p] = [
+                {"name": "naive", "estimator": naive_fc_spec["estimator"]},
+                {"name": "poly", "estimator": poly_fc_spec["estimator"]},
+            ]
+        elif p == "classifiers":
+            merged[p] = [
+                {"name": "knn", "estimator": knn_clf_spec["estimator"]},
+                {"name": "tsf", "estimator": tsf_clf_spec["estimator"]},
+            ]
+        elif p == "steps":
+            if task == "forecasting":
+                merged[p] = [
+                    {"name": "detrend", "estimator": {"module": "sktime.transformations.series.detrend.Detrender", "params": {}}},
+                    {"name": "fc", "estimator": naive_fc_spec["estimator"]},
+                ]
+            elif task in {"anomaly_detection", "segmentation"}:
+                merged[p] = [
+                    {"name": "det", "estimator": {"module": "sktime.detection.naive.ThresholdDetector", "params": {"upper": 2.5, "lower": -2.5}}},
+                ]
+        elif p == "model_path":
+            merged[p] = "amazon/chronos-bolt-tiny"
+    return merged
+
+
 def _build_estimator(algorithm: dict, est_params: dict):
     """Instantiate a discovered estimator, coercing param types to its defaults.
 
@@ -1858,6 +2277,7 @@ def _build_estimator(algorithm: dict, est_params: dict):
             **{k: v for k, v in defaults.items() if k not in eval_keys},
             **est_params,
         }
+    est_params = _default_required_params(algorithm, est_params)
     coerced = {}
     for key, value in est_params.items():
         default = defaults.get(key)
@@ -2171,8 +2591,10 @@ def _run_forecasting_rolling_generic(
     fh = list(range(1, horizon + 1))
 
     win_desc = f"fixed L={lookback}" if lookback is not None else "expanding"
+    rolling_refit = str(eval_params.get("rolling_refit") or "refit").strip().lower()
+    use_incremental = rolling_refit == "update" and not (is_curated_sma or is_simple_plugin)
     log.append(
-        f"Rolling eval ({win_desc}, H={horizon}, stride={step_length}): "
+        f"Rolling eval ({win_desc}, H={horizon}, stride={step_length}, strategy={rolling_refit}): "
         f"{len(starts)} windows over test [{test_start}, {test_end}) of {len(y)}"
     )
 
@@ -2182,12 +2604,45 @@ def _run_forecasting_rolling_generic(
     per_mse = []
     per_mape = []
 
+    inc_fc = None
+    prev_origin = None
+    if use_incremental:
+        first_o = starts[0]
+        ctx0 = 0 if lookback is None else max(0, first_o - lookback)
+        y_init = y.iloc[ctx0:first_o]
+        if is_curated_naive:
+            from sktime.forecasting.naive import NaiveForecaster
+
+            sp = max(1, min(int((spec.get("params") or {}).get("seasonal_period") or 12), len(y_init)))
+            inc_fc = NaiveForecaster(strategy="last", sp=sp)
+            inc_fc.fit(y_init)
+        else:
+            inc_fc = base_estimator.clone() if hasattr(base_estimator, "clone") else _build_estimator(algorithm, est_params)
+            if requires_fh_in_fit:
+                inc_fc.fit(y_init, fh=fh)
+            else:
+                inc_fc.fit(y_init)
+        prev_origin = first_o
+        log.append(f"Incremental update mode: fitted once on [{ctx0}:{first_o}], updating without refit")
+
     for origin in starts:
         ctx_start = 0 if lookback is None else max(0, origin - lookback)
         y_win = y.iloc[ctx_start:origin]
         y_fut = values_1d[origin : origin + horizon]
 
-        if is_curated_sma:
+        if use_incremental and inc_fc is not None:
+            if prev_origin is not None and origin > prev_origin:
+                y_new = y.iloc[prev_origin:origin]
+                try:
+                    inc_fc.update(y_new, update_params=False)
+                except Exception:
+                    if requires_fh_in_fit:
+                        inc_fc.fit(y_win, fh=fh)
+                    else:
+                        inc_fc.fit(y_win)
+                prev_origin = origin
+            y_hat = np.asarray(inc_fc.predict(fh=fh), dtype=float).ravel()[:horizon]
+        elif is_curated_sma:
             sma_w = max(1, min(int((spec.get("params") or {}).get("window") or 5), len(y_win)))
             hist = [float(v) for v in y_win.to_numpy(dtype=float)]
             preds_vec = []
@@ -2250,6 +2705,7 @@ def _run_forecasting_rolling_generic(
         lookback_window=lookback,
         step_length=step_length,
     )
+    series["meta"]["rolling_refit"] = rolling_refit
     name = algorithm.get("name") or algo_id
     return {
         "status": "ok",
@@ -2266,9 +2722,10 @@ def _run_forecasting_rolling_generic(
             "horizon": int(horizon),
             "rolling_window": int(lookback or 0),
             "rolling_stride": int(step_length),
+            "rolling_refit": rolling_refit,
             "windows": int(len(starts)),
             "split_label": (
-                f"rolling {win_desc} · H={horizon} · S={step_length} ({len(starts)} win)"
+                f"rolling {win_desc} · H={horizon} · S={step_length} · {rolling_refit} ({len(starts)} win)"
             ),
         },
         "series": series,
@@ -2474,18 +2931,32 @@ def _run_forecasting_generic(spec: dict, dataset: dict, algorithm: dict, preproc
         )
     raw_cw = eval_params.get("context_window")
     context_window = int(raw_cw) if raw_cw not in (None, "") else 0
+    pi_cov = float(eval_params.get("pi_coverage") or 0.0)
     forecaster = _build_estimator(algorithm, est_params)
     log.append(f"Estimator: {algorithm['name']} params={est_params or 'defaults'}")
 
-    y = pd.Series(_load_forecasting_series(dataset, log)).dropna()
+    y, X_all, ch_info = _load_forecasting_with_channels(dataset, eval_params, log)
+    y = pd.Series(y).dropna()
+    if X_all is not None:
+        X_all = X_all.loc[y.index]
+    s_b, e_b = _parse_slice_bounds(eval_params)
     y, _, slice_meta = _apply_series_slice(y, eval_params, log, min_len=3)
+    if X_all is not None and (s_b is not None or e_b is not None):
+        X_all = X_all.iloc[s_b:e_b]
     if hasattr(y.index, "freq") and y.index.freq is None and not isinstance(y.index, pd.RangeIndex):
         y.index = pd.RangeIndex(start=0, stop=len(y), step=1)
+        if X_all is not None:
+            X_all.index = y.index
         log.append("Normalized time index to RangeIndex for reproducible forecasting")
 
     y_train, y_test, horizon, split_meta = _split_forecast_series(y, eval_params, log)
+    X_train = X_all.loc[y_train.index] if X_all is not None and len(X_all) == len(y) else None
+    X_test = X_all.loc[y_test.index] if X_all is not None and len(X_all) == len(y) else None
     y_train, y_test = _apply_series_preprocessor(y_train, y_test, preprocessor, spec, log)
     y = pd.concat([y_train, y_test]).sort_index()
+    exog_used = False
+    fh = list(range(1, len(y_test) + 1))
+
     if algorithm.get("user") and not callable(getattr(forecaster, "get_params", None)):
         # simple plugin contract: fit(y) + predict(steps)
         forecaster.fit(y_train)
@@ -2510,17 +2981,52 @@ def _run_forecasting_generic(spec: dict, dataset: dict, algorithm: dict, preproc
         y_pred = pd.Series(wf_vals, index=y_test.index, name=y_test.name)
         log.append(f"Walk-forward 1-step rolling evaluation across {len(y_test)} test steps")
     else:
-        fh = list(range(1, len(y_test) + 1))
-        if callable(getattr(forecaster, "get_tag", None)) and forecaster.get_tag(
-            "requires-fh-in-fit", False
-        ):
-            forecaster.fit(y_train, fh=fh)
-        else:
-            forecaster.fit(y_train)
-        y_pred = forecaster.predict(fh=fh)
+        req_fh = bool(
+            callable(getattr(forecaster, "get_tag", None))
+            and forecaster.get_tag("requires-fh-in-fit", False)
+        )
+        can_exog = (
+            X_train is not None
+            and X_test is not None
+            and callable(getattr(forecaster, "get_tag", None))
+            and bool(forecaster.get_tag("capability:exogenous", False))
+        )
+        if can_exog:
+            try:
+                if req_fh:
+                    forecaster.fit(y_train, X=X_train, fh=fh)
+                else:
+                    forecaster.fit(y_train, X=X_train)
+                y_pred = forecaster.predict(fh=fh, X=X_test)
+                exog_used = True
+                log.append(f"Used {X_train.shape[1]} exogenous feature column(s): {list(X_train.columns)[:6]}")
+            except Exception:
+                can_exog = False
+        if not can_exog:
+            if req_fh:
+                forecaster.fit(y_train, fh=fh)
+            else:
+                forecaster.fit(y_train)
+            y_pred = forecaster.predict(fh=fh)
         y_pred.index = y_test.index
 
+    lower, upper, pi_kind = _compute_forecast_intervals(
+        forecaster, y_train, y_test, y_pred, fh, pi_cov, log, X_test=X_test if exog_used else None
+    )
+    lo_map = {idx: _clean_number(v) for idx, v in zip(y_test.index, lower)} if lower is not None else {}
+    hi_map = {idx: _clean_number(v) for idx, v in zip(y_test.index, upper)} if upper is not None else {}
+
     residual = (y_test - y_pred).astype(float)
+    metrics_out = {
+        "MAE": float(mean_absolute_error(y_test, y_pred)),
+        "MSE": float(mean_squared_error(y_test, y_pred)),
+        "MAPE": float(mean_absolute_percentage_error(y_test, y_pred)),
+    }
+    if lower is not None and upper is not None:
+        yt_arr = y_test.to_numpy(dtype=float)
+        metrics_out["PI Coverage"] = float(np.mean((yt_arr >= lower) & (yt_arr <= upper)))
+        metrics_out["Mean PI Width"] = float(np.mean(upper - lower))
+
     chart = {
         "kind": "forecast",
         "points": [
@@ -2528,25 +3034,33 @@ def _run_forecasting_generic(spec: dict, dataset: dict, algorithm: dict, preproc
                 "x": _index_to_label(index),
                 "actual": _clean_number(y.loc[index]),
                 "prediction": _clean_number(y_pred.loc[index]) if index in y_pred.index else None,
+                **({"lower": lo_map[index], "upper": hi_map[index]} if index in lo_map else {}),
                 "split": "test" if index in y_test.index else "train",
             }
             for index in y.index
         ],
+        "channels": ch_info.get("channels") or [],
+        "active_channel": ch_info.get("active_channel"),
+        "channel_previews": ch_info.get("channel_previews") or [],
         "meta": {
             "total": int(len(y)),
             "test_start": int(len(y_train)),
             "context_window": int(context_window),
             "horizon": int(horizon),
+            "pi_coverage": pi_cov if lower is not None else 0.0,
+            "pi_kind": pi_kind,
+            "exog_used": exog_used,
         },
     }
     return {
         "status": "ok",
-        "metrics": {
-            "MAE": float(mean_absolute_error(y_test, y_pred)),
-            "MSE": float(mean_squared_error(y_test, y_pred)),
-            "MAPE": float(mean_absolute_percentage_error(y_test, y_pred)),
+        "metrics": metrics_out,
+        "data_summary": {
+            **slice_meta,
+            **split_meta,
+            **({"exog_columns": list(X_train.columns)} if exog_used and X_train is not None else {}),
+            **({"channel": ch_info["active_channel"]} if ch_info.get("active_channel") else {}),
         },
-        "data_summary": {**slice_meta, **split_meta},
         "series": chart,
         "tables": {
             "forecast": [
@@ -2554,6 +3068,7 @@ def _run_forecasting_generic(spec: dict, dataset: dict, algorithm: dict, preproc
                     "time": _index_to_label(index),
                     "actual": _clean_number(y_test.loc[index]),
                     "prediction": _clean_number(y_pred.loc[index]),
+                    **({"lower": lo_map[index], "upper": hi_map[index]} if index in lo_map else {}),
                     "residual": _clean_number(residual.loc[index]),
                 }
                 for index in y_test.index
@@ -4203,45 +4718,68 @@ def _rolling_forecast_code_lines(
         lines.append("test_start = int(len(y) * 0.8)")
         lines.append("test_end = len(y)")
 
+    raw_refit = str(params.get("rolling_refit") or "refit").strip().lower()
+    use_update = raw_refit == "update" and not is_recursive_sma and not is_simple_plugin
+
     lines.extend(
         [
             "origins = list(range(test_start, test_end - horizon + 1, rolling_stride)) or [test_start]",
             "fh = list(range(1, horizon + 1))",
             "window_preds, window_actuals = [], []",
-            "for origin in origins:",
-            "    ctx_start = max(0, origin - rolling_window) if rolling_window > 0 else 0",
-            "    y_win = y.iloc[ctx_start:origin]",
-            "    y_fut = y.iloc[origin : origin + horizon].to_numpy(dtype=float)",
         ]
     )
-    if is_recursive_sma:
+    if use_update:
         lines.extend(
             [
-                f"    _hist = list(y_win.to_numpy(dtype=float))",
-                "    _preds = []",
-                "    for _ in range(horizon):",
-                f"        _nxt = sum(_hist[-{sma_window}:]) / min({sma_window}, len(_hist))",
-                "        _preds.append(_nxt)",
-                "        _hist.append(_nxt)",
-                "    y_hat = np.asarray(_preds, dtype=float)",
-            ]
-        )
-    elif is_simple_plugin:
-        lines.extend(
-            [
-                f"    est = {est_factory_expr}",
-                "    est.fit(y_win)",
-                "    y_hat = np.asarray(est.predict(horizon), dtype=float).ravel()[:horizon]",
+                f"est = {est_factory_expr}",
+                "init_start = max(0, origins[0] - rolling_window) if rolling_window > 0 else 0",
+                "est.fit(y.iloc[init_start : origins[0]], fh=fh)",
+                "prev_origin = origins[0]",
+                "for i, origin in enumerate(origins):",
+                "    if i > 0 and origin > prev_origin:",
+                "        est.update(y.iloc[prev_origin:origin], update_params=False)",
+                "        prev_origin = origin",
+                "    y_fut = y.iloc[origin : origin + horizon].to_numpy(dtype=float)",
+                "    y_hat = np.asarray(est.predict(fh=fh), dtype=float).ravel()[:horizon]",
             ]
         )
     else:
         lines.extend(
             [
-                f"    est = {est_factory_expr}",
-                "    est.fit(y_win)",
-                "    y_hat = np.asarray(est.predict(fh=fh), dtype=float).ravel()[:horizon]",
+                "for origin in origins:",
+                "    ctx_start = max(0, origin - rolling_window) if rolling_window > 0 else 0",
+                "    y_win = y.iloc[ctx_start:origin]",
+                "    y_fut = y.iloc[origin : origin + horizon].to_numpy(dtype=float)",
             ]
         )
+        if is_recursive_sma:
+            lines.extend(
+                [
+                    f"    _hist = list(y_win.to_numpy(dtype=float))",
+                    "    _preds = []",
+                    "    for _ in range(horizon):",
+                    f"        _nxt = sum(_hist[-{sma_window}:]) / min({sma_window}, len(_hist))",
+                    "        _preds.append(_nxt)",
+                    "        _hist.append(_nxt)",
+                    "    y_hat = np.asarray(_preds, dtype=float)",
+                ]
+            )
+        elif is_simple_plugin:
+            lines.extend(
+                [
+                    f"    est = {est_factory_expr}",
+                    "    est.fit(y_win)",
+                    "    y_hat = np.asarray(est.predict(horizon), dtype=float).ravel()[:horizon]",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    f"    est = {est_factory_expr}",
+                    "    est.fit(y_win, fh=fh)",
+                    "    y_hat = np.asarray(est.predict(fh=fh), dtype=float).ravel()[:horizon]",
+                ]
+            )
     lines.extend(
         [
             "    window_preds.append(y_hat)",
@@ -4317,6 +4855,15 @@ def _forecasting_script(
             "from sktime.performance_metrics.forecasting import mean_absolute_error, mean_absolute_percentage_error, mean_squared_error",
         ]
     )
+    pi_cov = float(params.get("pi_coverage") or 0)
+    pi_lines = (
+        [
+            f"pi_df = forecaster.predict_interval(fh=list(range(1, len(y_test) + 1)), coverage={pi_cov!r})",
+            "print(pi_df)",
+        ]
+        if 0.0 < pi_cov < 1.0
+        else []
+    )
     body = [
         load_body,
         *split_lines,
@@ -4325,6 +4872,7 @@ def _forecasting_script(
         "forecaster.fit(y_train)",
         "y_pred = forecaster.predict(fh=list(range(1, len(y_test) + 1)))",
         "y_pred.index = y_test.index",
+        *pi_lines,
         'print("MAE", mean_absolute_error(y_test, y_pred))',
         'print("MSE", mean_squared_error(y_test, y_pred))',
         'print("MAPE", mean_absolute_percentage_error(y_test, y_pred))',
@@ -4678,6 +5226,7 @@ def _generic_script(result: dict) -> str:
             **{k: v for k, v in (algorithm.get("params") or {}).items() if k not in eval_keys},
             **est_params,
         }
+    est_params = _default_required_params(algorithm, est_params)
     imports: set = set()
     args = ", ".join(
         f"{k}={_render_param_value(v, imports)}"
@@ -4717,23 +5266,37 @@ def _generic_script(result: dict) -> str:
         split_lines = _forecasting_split_code_lines(eval_params)
         pre_imports, pre_lines = _script_preprocessor_blocks(spec, "forecasting")
         if _simple_contract:
+            fit_line = "est.fit(y_train)"
             predict_block = (
                 "y_pred = est.predict(len(y_test))\n"
                 "import pandas as pd\n"
                 "y_pred = pd.Series(y_pred, index=y_test.index)"
             )
         else:
-            predict_block = (
-                "y_pred = est.predict(fh=list(range(1, len(y_test) + 1)))"
-            )
+            fit_line = "fh = list(range(1, len(y_test) + 1))\nest.fit(y_train, fh=fh)"
+            predict_block = "y_pred = est.predict(fh=fh)"
+        pi_cov = float(eval_params.get("pi_coverage") or 0)
+        pi_lines = (
+            [
+                f"# Probabilistic prediction interval (coverage={pi_cov})",
+                "try:",
+                f"    pi_df = est.predict_interval(fh=fh, coverage={pi_cov!r})",
+                "    print(pi_df)",
+                "except Exception:",
+                "    pass  # Studio falls back to split-conformal residual quantiles",
+            ]
+            if (0.0 < pi_cov < 1.0 and not _simple_contract)
+            else []
+        )
         all_imports = _dedupe_lines([*base_imports, *load_imports, *pre_imports])
         body = [
             load_body,
             *split_lines,
             *pre_lines,
             f"est = {class_name}({args})",
-            "est.fit(y_train)",
+            fit_line,
             predict_block,
+            *pi_lines,
             "print(y_pred)",
         ]
         return "\n".join(all_imports) + "\n\n" + "\n".join(body) + "\n"

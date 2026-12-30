@@ -13,14 +13,14 @@
   <a href="https://netmanaiops.github.io/libraryts/"><img src="https://img.shields.io/badge/Homepage-AI--Native%20Sandbox%20%26%20Cases-0d0d0d?style=flat-square" alt="LibraryTS Homepage & Interactive Cases" /></a>
   <a href="https://netmanaiops.github.io/libraryts/benchmark/"><img src="https://img.shields.io/badge/Benchmark%20Leaderboard-910%20claims%20%C2%B7%2092.2%25%20reproduced-10b981?style=flat-square" alt="Benchmark Leaderboard" /></a>
   <a href="https://netmanaiops.github.io/libraryts/course/"><img src="https://img.shields.io/badge/Course%20Hub-Lectures%201--9%20Syllabus-475569?style=flat-square" alt="Course Hub & Colab Syllabus" /></a>
-  <a href="playground/benchmark/state.json"><img src="https://img.shields.io/badge/Catalog-315%2F327%20covered%20(96.3%25)%20%C2%B7%206%20tasks-3b82f6?style=flat-square" alt="Catalog Algorithms" /></a>
+  <a href="playground/benchmark/state.json"><img src="https://img.shields.io/badge/Catalog-315%2F327%20covered%20(96.3%25)%20%C2%B7%207%20tasks-3b82f6?style=flat-square" alt="Catalog Algorithms" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%20%E2%80%93%203.13-6366f1?style=flat-square" alt="Python Versions" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-BSD%203--Clause-0f172a?style=flat-square" alt="BSD 3-Clause License" /></a>
 </p>
 
 ---
 
-**LibraryTS** transforms the [`sktime`](https://github.com/sktime/sktime) ecosystem into an end-to-end **Time Series Sandbox** engineered for both human researchers and autonomous AI agents. It unifies algorithm discovery, standardized `train` / `run` / `evaluate` lifecycles, a native deep & statistical time-series anomaly detection suite (`LibraryTS-AD`), an interactive Web Playground, and a paper-verified reproducibility leaderboard across **6 core time-series tasks**.
+**LibraryTS** transforms the [`sktime`](https://github.com/sktime/sktime) ecosystem into an end-to-end **Time Series Sandbox** engineered for both human researchers and autonomous AI agents. It unifies algorithm discovery, standardized `train` / `run` / `evaluate` lifecycles, universal rolling-window &amp; K-Fold CV protocols, probabilistic prediction intervals, a native deep &amp; statistical time-series anomaly detection suite (`LibraryTS-AD`), an interactive Web Playground Studio, and a paper-verified reproducibility leaderboard across **7 core time-series tasks**.
 
 ## Architecture Overview
 
@@ -30,7 +30,9 @@
 
 ## Why LibraryTS?
 
-- **One Unified Interface Across 6 Tasks & 327 Algorithms** — Discover and execute **Forecasting**, **Anomaly Detection**, **Classification**, **Regression**, **Clustering**, and **Causal Discovery** models through one consistent JSON-envelope CLI, interactive web UI, or Python API.
+- **One Unified Interface Across 7 Tasks & 327+ Algorithms** — Discover and execute **Forecasting**, **Anomaly Detection**, **Segmentation & Change-Point**, **Classification** (160+ UCR/UEA archive datasets), **Regression**, **Clustering**, and **Causal Discovery** models through one consistent JSON-envelope CLI, interactive web Studio, or Python API.
+- **Interactive Evaluation, Rolling Windows, K-Fold CV & Prediction Intervals** — Visual drag-and-drop Data Range & Train/Test Split Studio bar, fixed/expanding **Rolling Window** (`refit` or incremental `update`) across Forecasting, Anomaly Detection, Segmentation, and Causal Discovery, **Stratified/Regular K-Fold CV** for Classification & Regression, **Multivariate CSV / Exogenous `X`** channel switching, and native or split-conformal **80%/90%/95% Prediction Intervals**.
+- **Auto-Recommend, One-Click Multi-Model Arena & Grid Sweep** — Built-in statistical signal diagnosis (`libraryts recommend`), ranked multi-model benchmark Arena (`libraryts compare`, including Zero-Shot Foundation Pack), 1D/2D hyperparameter sensitivity sweeps (`libraryts sweep`), anti-leakage submission verifier (`libraryts verify`), and agent benchmark harness (`libraryts agent-eval`).
 - **Native `LibraryTS-AD` Detection Zoo & Metrics** — Ships 15 native deep anomaly detectors (`AnomalyTransformer`, `BeatGAN`, `COUTA`, `DAGMM`, `Donut`, `FCVAE`, `FITS`, `KANAD`, `KMeansAD`, `LSTMAD`, `ModernTCN`, `OmniAnomaly`, `TimesNet`, `TranAD`, `USAD`), PyOD/subspace wrappers, changepoint & HMM detectors, and score/affiliation evaluation metrics (`AUC-ROC`, `VUS-ROC`, `PA-F1`, `Affiliation F1`).
 - **Deep & Foundation Models Ready to Run** — Includes `TSLib` forecasting adapters (`DLinear`, `NLinear`, `FEDformer`, `SCINet`, `PatchTST`, `TimesNet`, `iTransformer`), zero-shot foundation models (`Chronos-Bolt`, `TinyTimeMixer`, `MOMENT`, `Time-MoE`, `Time-LLM`), and ensemble/compositor support with nested specs.
 - **Train Once, Evaluate Everywhere** — `libraryts train` persists fitted estimators, preprocessors, and evaluation protocols to `playground/models/<model_id>/`; `libraryts run --model-id` reloads and scores without refitting, and exports standalone Python scripts (`script`) and Markdown reports (`report`).
@@ -98,15 +100,25 @@ docker run --rm libraryts-playground:latest libraryts catalog --compact
 
 ---
 
-### 2. Unified 6-Task CLI (`libraryts`)
+### 2. Unified 7-Task CLI (`libraryts`)
 
-Installing the package exposes the unified **`libraryts`** console script (`playground.libraryts:main`, zero extra dependencies beyond core `sktime`; also runnable directly as `python playground/libraryts.py`). Designed for automated research harnesses, CI verification, and agent tool calls across all 6 tasks — every invocation returns a single-line JSON envelope on `stdout`:
+Installing the package exposes the unified **`libraryts`** console script (`playground.libraryts:main`, zero extra dependencies beyond core `sktime`; also runnable directly as `python playground/libraryts.py`). Designed for automated research harnesses, CI verification, and agent tool calls across all 7 tasks — every invocation returns a single-line JSON envelope on `stdout`:
 
 ```bash
 # Discover tasks, algorithms, datasets, metrics, and preprocessors
 libraryts ls tasks
 libraryts ls algorithms --task anomaly_detection
-libraryts ls datasets --task forecasting
+libraryts ls datasets --task classification
+
+# Diagnose signal properties & auto-recommend Top-3 enabled pipelines
+libraryts recommend --task forecasting --dataset airline
+
+# Compare multiple models under the exact same split / rolling protocol (or --pack foundation)
+libraryts compare --task forecasting --dataset airline --pack fast --compact
+
+# 1D / 2D hyperparameter grid sweep with sensitivity curve & heatmap payload
+libraryts sweep --task forecasting --dataset airline \
+  --algorithm registered-forecasting-PolynomialTrendForecaster --grid degree=1,2,3 --compact
 
 # Train once & persist model + preprocessor under playground/models/<model_id>/
 libraryts train \
@@ -115,8 +127,12 @@ libraryts train \
   --model-id dlinear-etth1-96 \
   --param seq_len=336 --param pred_len=96 --param horizon=96 --param eval_mode=rolling
 
-# Score persisted model without refitting & save full output
-libraryts run --model-id dlinear-etth1-96 --compact --out run.json
+# Score persisted model without refitting, with 90% prediction intervals & save full snapshot
+libraryts run --model-id dlinear-etth1-96 --param pi_coverage=0.9 --compact --out run.json
+
+# Verify a run snapshot against an anti-leakage rubric, or run the built-in agent benchmark suite
+libraryts verify --from run.json --rubric rubric.json
+libraryts agent-eval --suite rolling
 
 # Re-score a saved run with extra metrics, or export Python / Markdown reproduction artifacts
 libraryts evaluate --from run.json --metric rmse --metric smape
@@ -222,7 +238,11 @@ sktime/                     Core sktime estimators + native TSAD zoo, TSLib & fo
 playground/
 ├── server.py               Lightweight HTTP server for Web Playground Studio, /course & /benchmark
 ├── colab.py                Google Colab Studio launcher, synthetic signal lab & ipywidgets arenas
-├── libraryts.py            Unified 6-task `libraryts` JSON-envelope CLI (`playground.libraryts:main`)
+├── libraryts.py            Unified 7-task `libraryts` JSON-envelope CLI (`playground.libraryts:main`)
+├── recommender.py          Statistical dataset diagnosis & Top-3 pipeline recommender
+├── arena.py                Multi-model Arena benchmark (`compare`) & 1D/2D grid sweep (`sweep`)
+├── verifier.py             Anti-leakage rubric verifier (`verify`) for coursework & agents
+├── agent_benchmark.py      Built-in time-series agent evaluation suites (`agent-eval`)
 ├── cli/ & service/         Typer `libraryts-ad` AD service CLI (`playground.cli.app:app`) & services
 ├── static/ & course/       Playground Studio web assets & static GitHub Pages Course Hub
 ├── catalog.py              Dynamic estimator/dataset/preprocessor discovery & snapshot generator

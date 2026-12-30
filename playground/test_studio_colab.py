@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import sys
 import types
 import unittest
@@ -508,7 +509,7 @@ class PlaygroundHttpEndpointsTests(unittest.TestCase):
         self.assertEqual(st_j, 200)
         self.assertIn("application/json", ct_j)
         cases = json.loads(body_j.decode("utf-8"))
-        self.assertEqual(len(cases), 36)
+        self.assertEqual(len(cases), 40)
         st_f, ct_f, body_f = self._get(f"/cases/{cases[0]['figure']}")
         self.assertEqual(st_f, 200)
         self.assertIn("image/png", ct_f)
@@ -1238,6 +1239,221 @@ class PlaygroundHttpEndpointsTests(unittest.TestCase):
         self.assertEqual(len(res_cr["series"]["windows"]), 3)
         self.assertIn("Mean Edge F1", res_cr["metrics"])
         self.assertIn("win_w, stride = 200, 200", res_cr["code"])
+
+    def test_roadmap_features_unlocked_pi_multivariate_recommend_arena_sweep_verify_agent_eval(self):
+        import io
+        import json
+        import tempfile
+        from pathlib import Path
+        import libraryts
+        from agent_benchmark import run_agent_benchmark
+        from verifier import verify_submission
+
+        # 1) Unlocked required_params composite/wrapper models + executable generated Python
+        for algo_id, extra in (
+            ("registered-forecasting-DirectReductionForecaster", {"estimator": "Ridge", "window_length": 12}),
+            ("registered-forecasting-EnsembleForecaster", {}),
+            ("registered-forecasting-ConformalIntervals", {"forecaster": "NaiveForecaster"}),
+        ):
+            st, res = self._post_json(
+                "/api/run",
+                {
+                    "task": "forecasting",
+                    "dataset_id": "airline",
+                    "algorithm_id": algo_id,
+                    "params": {"horizon": 12, **extra},
+                },
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(res["status"], "ok", res)
+            self.assertIn("MAE", res["metrics"])
+            ns: dict = {}
+            with contextlib.redirect_stdout(io.StringIO()):
+                exec(compile(res["code"], f"<gen-{algo_id}>", "exec"), ns)
+            self.assertIn("y_pred", ns)
+
+        # 2) Rolling incremental update (no-refit) + executable codegen
+        st_upd, res_upd = self._post_json(
+            "/api/run",
+            {
+                "task": "forecasting",
+                "dataset_id": "airline",
+                "algorithm_id": "naive-seasonal-last",
+                "params": {
+                    "eval_mode": "rolling",
+                    "rolling_window": 36,
+                    "horizon": 12,
+                    "rolling_stride": 6,
+                    "rolling_refit": "update",
+                    "test_fraction": 0.3,
+                },
+            },
+        )
+        self.assertEqual(st_upd, 200)
+        self.assertEqual(res_upd["status"], "ok")
+        self.assertIn("update", res_upd["data_summary"]["split_label"])
+        self.assertIn("est.update(", res_upd["code"])
+        ns_upd: dict = {}
+        with contextlib.redirect_stdout(io.StringIO()):
+            exec(compile(res_upd["code"], "<gen-roll-upd>", "exec"), ns_upd)
+        self.assertGreaterEqual(len(ns_upd["origins"]), 4)
+
+        # 3) Probabilistic prediction intervals (90% PI) + coverage/width metrics
+        st_pi, res_pi = self._post_json(
+            "/api/run",
+            {
+                "task": "forecasting",
+                "dataset_id": "airline",
+                "algorithm_id": "registered-forecasting-PolynomialTrendForecaster",
+                "params": {"horizon": 12, "degree": 2, "pi_coverage": 0.9},
+            },
+        )
+        self.assertEqual(st_pi, 200)
+        self.assertEqual(res_pi["status"], "ok")
+        self.assertIn("PI Coverage", res_pi["metrics"])
+        self.assertIn("Mean PI Width", res_pi["metrics"])
+        pi_pts = [p for p in res_pi["series"]["points"] if "lower" in p and "upper" in p]
+        self.assertEqual(len(pi_pts), 12)
+        self.assertTrue(all(p["lower"] <= p["upper"] for p in pi_pts))
+
+        # 4) Multivariate CSV upload + channel selection + small multiples previews
+        csv_rows = ["t,load,temp,price"]
+        for i in range(60):
+            temp = 20.0 + 5.0 * math.sin(2 * math.pi * i / 12.0)
+            price = 50.0 + 0.3 * i
+            load = 100.0 + 2.0 * temp + 0.4 * price
+            csv_rows.append(f"{i},{load:.3f},{temp:.3f},{price:.3f}")
+        st_up, up_res = self._post_json(
+            "/api/datasets/upload",
+            {
+                "task": "forecasting",
+                "name": "multivar_grid.csv",
+                "csv_text": "\n".join(csv_rows),
+                "target_column": "load",
+            },
+        )
+        self.assertEqual(st_up, 200)
+        self.assertEqual(up_res["status"], "ok")
+        self.assertEqual(up_res["channels"], ["load", "temp", "price"])
+        mv_ds_id = up_res["dataset"]["id"]
+
+        st_mv, mv_res = self._post_json(
+            "/api/run",
+            {
+                "task": "forecasting",
+                "dataset_id": mv_ds_id,
+                "algorithm_id": "registered-forecasting-PolynomialTrendForecaster",
+                "params": {"horizon": 10, "channel": "temp"},
+            },
+        )
+        self.assertEqual(st_mv, 200)
+        self.assertEqual(mv_res["status"], "ok")
+        self.assertEqual(mv_res["series"]["active_channel"], "temp")
+        self.assertEqual(len(mv_res["series"]["channel_previews"]), 3)
+
+        # 5) Auto-Recommend HTTP endpoint + CLI
+        st_rec, rec_res = self._post_json(
+            "/api/recommend", {"task": "forecasting", "dataset_id": "airline"}
+        )
+        self.assertEqual(st_rec, 200)
+        self.assertEqual(rec_res["status"], "ok")
+        self.assertEqual(len(rec_res["recommendations"]), 3)
+        self.assertTrue(rec_res["diagnosis"]["has_seasonality"])
+        self.assertEqual(rec_res["diagnosis"]["seasonal_period"], 12)
+
+        # 6) Arena Compare HTTP endpoint
+        st_cmp, cmp_res = self._post_json(
+            "/api/compare",
+            {
+                "task": "forecasting",
+                "dataset_id": "airline",
+                "algorithms": [
+                    "naive-seasonal-last",
+                    "registered-forecasting-PolynomialTrendForecaster",
+                    "registered-forecasting-DirectReductionForecaster",
+                ],
+                "params": {"horizon": 12},
+            },
+        )
+        self.assertEqual(st_cmp, 200)
+        self.assertEqual(cmp_res["status"], "ok")
+        self.assertEqual(len(cmp_res["leaderboard"]), 3)
+        self.assertEqual(cmp_res["leaderboard"][0]["rank"], 1)
+        self.assertLessEqual(
+            cmp_res["leaderboard"][0]["primary_score"],
+            cmp_res["leaderboard"][-1]["primary_score"],
+        )
+
+        # 7) 1D & 2D Hyperparameter Grid Sweep HTTP endpoint
+        st_sw1, sw1 = self._post_json(
+            "/api/sweep",
+            {
+                "task": "forecasting",
+                "dataset_id": "airline",
+                "algorithm_id": "registered-forecasting-PolynomialTrendForecaster",
+                "params": {"horizon": 12},
+                "grid": {"degree": [1, 2, 3]},
+            },
+        )
+        self.assertEqual(st_sw1, 200)
+        self.assertEqual(sw1["series"]["kind"], "sweep_1d")
+        self.assertEqual(len(sw1["series"]["points"]), 3)
+
+        st_sw2, sw2 = self._post_json(
+            "/api/sweep",
+            {
+                "task": "forecasting",
+                "dataset_id": "airline",
+                "algorithm_id": "registered-forecasting-PolynomialTrendForecaster",
+                "params": {},
+                "grid": {"degree": [1, 2], "horizon": [6, 12]},
+            },
+        )
+        self.assertEqual(st_sw2, 200)
+        self.assertEqual(sw2["series"]["kind"], "sweep_2d")
+        self.assertEqual(len(sw2["series"]["matrix"]), 2)
+
+        # 8) Course / Anti-Leakage Rubric Verifier (pass + leakage block) & CLI
+        ver_ok = verify_submission(
+            run_data=res_upd,
+            rubric={
+                "task": "forecasting",
+                "dataset_id": "airline",
+                "allowed_eval_modes": ["rolling"],
+                "require_holdout": True,
+                "max_metrics": {"MAE": 60.0},
+            },
+        )
+        self.assertTrue(ver_ok["passed"], ver_ok)
+
+        ver_fail = verify_submission(
+            run_data=res_pi,
+            rubric={
+                "task": "forecasting",
+                "allowed_eval_modes": ["rolling"],
+            },
+        )
+        self.assertFalse(ver_fail["passed"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            snap_path = Path(tmpdir) / "snap.json"
+            rubric_path = Path(tmpdir) / "rubric.json"
+            snap_path.write_text(json.dumps({"status": "ok", "data": res_upd}), encoding="utf-8")
+            rubric_path.write_text(
+                json.dumps({"task": "forecasting", "allowed_eval_modes": ["rolling"], "max_metrics": {"MAE": 60.0}}),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = libraryts.main(["verify", "--from", str(snap_path), "--rubric", str(rubric_path)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(buf.getvalue())["data"]["passed"])
+
+        # 9) Agent-Eval benchmark suite (`rolling`)
+        ev_res = run_agent_benchmark(suite="rolling", agent="recommender")
+        self.assertEqual(ev_res["status"], "ok")
+        self.assertEqual(ev_res["passed"], ev_res["total"])
+        self.assertEqual(ev_res["pass_rate"], 1.0)
 
 
 if __name__ == "__main__":

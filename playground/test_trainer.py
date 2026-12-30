@@ -820,17 +820,17 @@ class NestedAndFallbackTests(TrainerTestCase):
         ran = json.loads(buf2.getvalue().strip().splitlines()[-1])
         self.assertIn("MAE", ran["data"]["metrics"])
 
-    def test_train_rejects_missing_required_nested_param(self):
-        with self.assertRaises(PlaygroundError) as ctx:
-            trainer.train(
-                {
-                    "algorithm_id": "DirectReductionForecaster",
-                    "dataset_id": "airline",
-                    "model_id": "t-missing-est",
-                    "params": {"horizon": 6},
-                }
-            )
-        self.assertIn("requires constructor params", str(ctx.exception))
+    def test_train_auto_fills_default_required_nested_param(self):
+        res = trainer.train(
+            {
+                "algorithm_id": "DirectReductionForecaster",
+                "dataset_id": "airline",
+                "model_id": "t-default-est",
+                "params": {"horizon": 6},
+            }
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["model_id"], "t-default-est")
 
     def test_anomaly_score_fallback_and_json_sanitize(self):
         import numpy as np
